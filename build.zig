@@ -54,7 +54,10 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_test_cmd.step);
         check_step.dependOn(&run_test_cmd.step);
 
-        const test_mod = b.step(b.fmt("test:{s}", .{mod_def.name}), b.fmt("Run tests for {s}", .{mod_def.name}));
+        const test_mod = b.step(
+            b.fmt("test:{s}", .{mod_def.name}),
+            b.fmt("Run tests for {s}", .{mod_def.name}),
+        );
         test_mod.dependOn(&run_test_cmd.step);
 
         const check_exe = b.addExecutable(.{
@@ -82,6 +85,19 @@ pub fn build(b: *std.Build) void {
     });
     const bench_index_install = b.addInstallArtifact(bench_index_exe, .{});
     b.step("bench-index", "Build the index benchmark").dependOn(&bench_index_install.step);
+
+    const bench_floor_exe = b.addExecutable(.{
+        .name = "bench-floor",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/floor.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = use_llvm,
+        .use_lld = use_llvm,
+    });
+    const bench_floor_install = b.addInstallArtifact(bench_floor_exe, .{});
+    b.step("bench-floor", "Build the scan floor benchmark").dependOn(&bench_floor_install.step);
 
     for (modules, 0..) |mod, i| {
         if (mod_defs[i].standalone) continue;

@@ -43,7 +43,9 @@ pub fn main() !void {
         try index.scan_start(args[1]);
         index.scan_wait();
         const elapsed_ns = timer.read();
-        std.debug.print("run={d} ms={d:.1} rows={d} entries={d} blocks={d} bytes={d} errors={d} dropped={d}\n", .{
+        const format = "run={d} ms={d:.1} rows={d} entries={d} blocks={d} bytes={d} " ++
+            "errors={d} dropped={d}\n";
+        std.debug.print(format, .{
             run,
             @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_ms,
             index.row_count_used(),
@@ -57,7 +59,8 @@ pub fn main() !void {
 }
 
 fn caches_drop(gpa: std.mem.Allocator) !void {
-    const argv = [_][]const u8{ "sudo", "-n", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches" };
+    const command = "sync; echo 3 > /proc/sys/vm/drop_caches";
+    const argv = [_][]const u8{ "sudo", "-n", "sh", "-c", command };
     var child = std.process.Child.init(&argv, gpa);
     const term = try child.spawnAndWait();
     if (term != .Exited or term.Exited != 0) return error.CachesDropFailed;
