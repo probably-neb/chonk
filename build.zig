@@ -5,13 +5,16 @@ const Module = struct {
     exe_name: ?[]const u8 = null,
     mod: ?*std.Build.Module = null,
     exe: ?*std.Build.Step.Compile = null,
+    /// Standalone modules import nothing, so they build, test and benchmark
+    /// without the UI stack.
+    standalone: bool = false,
 };
 
 const mod_defs = [_]Module{
     .{ .name = "base" },
     .{ .name = "text" },
     .{ .name = "bin", .exe_name = "chonk" },
-    .{ .name = "fs-index" },
+    .{ .name = "fs-index", .standalone = true },
     .{ .name = "ui" },
 };
 
@@ -25,35 +28,6 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run all tests");
     const check_step = b.step("check", "Run all checks");
-
-    // The index engine has no dependencies, so it builds, tests and benchmarks
-    // without the UI stack.
-    const index_mod = b.createModule(.{
-        .root_source_file = b.path("src/fs-index/index.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const index_test = b.addRunArtifact(b.addTest(.{
-        .root_module = index_mod,
-        .use_llvm = use_llvm,
-        .use_lld = use_llvm,
-    }));
-    b.step("test:index", "Run index engine tests").dependOn(&index_test.step);
-    test_step.dependOn(&index_test.step);
-
-    const bench_index_mod = b.createModule(.{
-        .root_source_file = b.path("bench/fs_index.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    bench_index_mod.addImport("index", index_mod);
-    const bench_index_exe = b.addExecutable(.{
-        .name = "bench-fs-index",
-        .root_module = bench_index_mod,
-        .use_llvm = use_llvm,
-        .use_lld = use_llvm,
-    });
-    b.step("bench-index", "Build the index benchmark").dependOn(&b.addInstallArtifact(bench_index_exe, .{}).step);
 
     var modules: [mod_defs.len]*std.Build.Module = undefined;
     var exes: [mod_defs.len]?*std.Build.Step.Compile = .{null} ** mod_defs.len;
@@ -92,7 +66,25 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(&check_exe.step);
     }
 
+    const fs_index_mod = modules[3];
+    std.debug.assert(std.mem.eql(u8, mod_defs[3].name, "fs-index"));
+    const bench_index_mod = b.createModule(.{
+        .root_source_file = b.path("bench/fs_index.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_index_mod.addImport("fs-index", fs_index_mod);
+    const bench_index_exe = b.addExecutable(.{
+        .name = "bench-fs-index",
+        .root_module = bench_index_mod,
+        .use_llvm = use_llvm,
+        .use_lld = use_llvm,
+    });
+    const bench_index_install = b.addInstallArtifact(bench_index_exe, .{});
+    b.step("bench-index", "Build the index benchmark").dependOn(&bench_index_install.step);
+
     for (modules, 0..) |mod, i| {
+        if (mod_defs[i].standalone) continue;
         for (modules, mod_defs, 0..) |other_mod, other_mod_def, j| {
             if (i == j) {
                 continue;
@@ -105,13 +97,18 @@ pub fn build(b: *std.Build) void {
         const raylib_dep = b.dependency("raylib-zig", .{
             .target = target,
             .optimize = optimize,
+            // A static raylib archive picks up the system .so files it links,
+            // which makes LLD warn and the first link of every build fail.
+            .linkage = std.builtin.LinkMode.dynamic,
         });
 
         const raylib = raylib_dep.module("raylib"); // main raylib module
         const raygui = raylib_dep.module("raygui"); // raygui module
         const raylib_artifact = raylib_dep.artifact("raylib"); // raylib C library
+        b.installArtifact(raylib_artifact);
 
-        for (modules) |mod| {
+        for (modules, mod_defs) |mod, mod_def| {
+            if (mod_def.standalone) continue;
             mod.linkLibrary(raylib_artifact);
             mod.addImport("raylib", raylib);
             mod.addImport("raygui", raygui);
@@ -123,7 +120,8 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
 
-        for (modules) |mod| {
+        for (modules, mod_defs) |mod, mod_def| {
+            if (mod_def.standalone) continue;
             mod.addImport("clay", zclay_dep.module("zclay"));
         }
     }
@@ -134,12 +132,14 @@ pub fn build(b: *std.Build) void {
             .enable_brotli = false,
         });
 
-        for (modules) |mod| {
+        for (modules, mod_defs) |mod, mod_def| {
+            if (mod_def.standalone) continue;
             mod.addImport("freetype", freetype_dep.module("mach-freetype"));
             mod.addImport("harfbuzz", freetype_dep.module("mach-harfbuzz"));
         }
     }
-    for (modules) |mod| {
+    for (modules, mod_defs) |mod, mod_def| {
+        if (mod_def.standalone) continue;
         mod.addAnonymousImport("FiraSans-Regular.ttf", .{
             .root_source_file = b.path("src/assets/fonts/FiraSans-Regular.ttf"),
         });
@@ -147,6 +147,8 @@ pub fn build(b: *std.Build) void {
 
     for (exes) |exe| {
         if (exe) |executable| {
+            // libraylib.so installs to zig-out/lib, beside zig-out/bin.
+            executable.root_module.addRPathSpecial("$ORIGIN/../lib");
             const install_step = b.addInstallArtifact(executable, .{});
             const run_cmd = b.addRunArtifact(executable);
 

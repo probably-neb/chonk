@@ -16,7 +16,15 @@ pub const frame_arena_alloc: Allocator = frame_arena.allocator();
 
 var page_current: Page = Page.create_select();
 var page_next: ?Page = null;
-var entry_next: ?*fs_index.FS_Store.Entry = null;
+var row_next: ?u32 = null;
+
+/// One index and one listing for the life of the app; both allocate their
+/// fixed budgets once at startup.
+var index: fs_index.Index = undefined;
+var listing: fs_index.Listing = undefined;
+/// The row whose files `listing` currently holds.
+var listing_row: u32 = fs_index.Index.row_none;
+var listing_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
 const screenWidth = 600;
 const screenHeight = 800;
 
@@ -31,13 +39,9 @@ const Page = union(enum) {
     },
     viewer: struct {
         path: [:0]const u8,
-        fs_store: fs_index.FS_Store = undefined,
-        entry_cur: *fs_index.FS_Store.Entry = undefined,
-        nav_stack: std.ArrayList(*fs_index.FS_Store.Entry) = .empty,
-        cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        worker_thread: ?std.Thread = null,
+        row_cur: u32 = 0,
+        nav_stack: std.ArrayList(u32) = .empty,
         dbg: struct {
-            files_indexed: u64 = 0,
             files_indexed_prev: u64 = 0,
         } = .{},
     },
@@ -73,6 +77,24 @@ pub fn main() anyerror!void {
 
     clay.setMeasureTextFunction(void, {}, text.clay_measure_text);
 
+    const cpu_count: u32 = @intCast(try Thread.getCpuCount());
+    try index.init(alloc_state, .{
+        .row_count_max = 1 << 22,
+        .name_bytes_max = 1 << 27,
+        .hardlink_slot_count = 1 << 20,
+        // Measured: warm scans want about one worker per core, cold scans want
+        // more requests in flight than cores; 16 to 32 serves both.
+        .worker_count = std.math.clamp(cpu_count, 16, 32),
+    });
+    defer index.deinit(alloc_state);
+    try listing.init(alloc_state, .{ .entry_count_max = 1 << 16, .name_bytes_max = 1 << 22 });
+    defer listing.deinit(alloc_state);
+
+    // `chonk <path>` opens straight into the viewer.
+    const args = try std.process.argsAlloc(alloc_state);
+    defer std.process.argsFree(alloc_state, args);
+    if (args.len > 1) page_next = Page.create_viewer(try alloc_state.dupeZ(u8, args[1]));
+
     // Main loop
     while (!rl.windowShouldClose()) { // Detect window close button or ESC key
         // TODO: max water mark
@@ -86,15 +108,11 @@ pub fn main() anyerror!void {
             switch (page_current) {
                 .select => {},
                 .viewer => |*viewer_data| {
-                    viewer_data.cancelled.store(true, .release);
-                    // Wait for the worker thread to finish before invalidating pointers
-                    if (viewer_data.worker_thread) |wt| {
-                        wt.join();
-                        viewer_data.worker_thread = null;
-                    }
+                    index.scan_cancel();
+                    index.scan_wait();
+                    listing_row = fs_index.Index.row_none;
                     viewer_data.nav_stack.deinit(alloc_state);
                     viewer_data.nav_stack = .empty;
-                    viewer_data.fs_store.deinit();
                     alloc_state.free(viewer_data.path);
                 },
             }
@@ -103,29 +121,13 @@ pub fn main() anyerror!void {
             switch (pn) {
                 .select => {},
                 .viewer => {
-                    const path = pn.viewer.path;
-                    page_current.viewer.fs_store.init(path) catch |err| {
-                        std.debug.print("ERROR: failed to init FS_Store: {any}\n", .{err});
+                    index.scan_start(pn.viewer.path) catch |err| {
+                        std.debug.print("ERROR: failed to scan {s}: {any}\n", .{ pn.viewer.path, err });
+                        alloc_state.free(pn.viewer.path);
                         page_current = page_prev;
                         break :page_swap;
                     };
-                    page_current.viewer.entry_cur = page_current.viewer.fs_store.root_entry_ptr;
-                    page_current.viewer.nav_stack = .empty;
-                    page_current.viewer.nav_stack.append(alloc_state, page_current.viewer.fs_store.root_entry_ptr) catch unreachable;
-                    page_current.viewer.worker_thread = Thread.spawn(.{}, fs_index.index_paths_starting_with, .{
-                        page_current.viewer.path,
-                        alloc_state,
-                        &page_current.viewer.fs_store,
-                        &page_current.viewer.dbg.files_indexed,
-                        &page_current.viewer.cancelled,
-                    }) catch |err| {
-                        std.debug.print("ERROR: failed to spawn worker thread: {any}\n", .{err});
-                        // viewer_data.worker_thread_pool_running.reset();
-                        // viewer_data.worker_thread_pool.deinit();
-                        // try viewer_data.worker_thread_pool_queue.enqueue(dir);
-                        page_current = page_prev;
-                        break :page_swap;
-                    };
+                    page_current.viewer.nav_stack.append(alloc_state, 0) catch unreachable;
                 },
             }
         }
@@ -178,10 +180,11 @@ pub fn main() anyerror!void {
 
             const files_per_second, const files_total = switch (page_current) {
                 .viewer => |*viewer_data| fps: {
-                    const files_per_second = @as(f64, @floatFromInt(viewer_data.dbg.files_indexed -| viewer_data.dbg.files_indexed_prev)) / frame_time;
-                    viewer_data.dbg.files_indexed_prev = viewer_data.dbg.files_indexed;
+                    const files_indexed = index.entries_scanned.load(.monotonic);
+                    const files_per_second = @as(f64, @floatFromInt(files_indexed -| viewer_data.dbg.files_indexed_prev)) / frame_time;
+                    viewer_data.dbg.files_indexed_prev = files_indexed;
 
-                    break :fps .{ files_per_second, viewer_data.dbg.files_indexed };
+                    break :fps .{ files_per_second, files_indexed };
                 },
                 .select => .{ 0, 0 },
             };
@@ -244,15 +247,15 @@ fn render_select(select_data: *Page.SelectData) !void {
                 .child_gap = 16,
             },
         })({
-            for (select_data.paths.?, 0..) |path, index| {
-                render_select_entry(path, index);
+            for (select_data.paths.?, 0..) |path, path_index| {
+                render_select_entry(path, path_index);
             }
         });
     });
 }
 
-fn render_select_entry(path: fs_index.TopLevelPath, index: usize) void {
-    const top_level_path_id = clay.ElementId.IDI("TopLevelPath", @intCast(index));
+fn render_select_entry(path: fs_index.TopLevelPath, path_index: usize) void {
+    const top_level_path_id = clay.ElementId.IDI("TopLevelPath", @intCast(path_index));
     clay.UI()(.{
         .id = top_level_path_id,
         .layout = .{
@@ -301,28 +304,11 @@ fn render_select_entry(path: fs_index.TopLevelPath, index: usize) void {
 }
 
 fn render_viewer(viewer_data: *Page.ViewerData) !void {
-    if (entry_next) |entry_next_ptr| {
-        viewer_data.entry_cur = entry_next_ptr;
-        entry_next = null;
+    if (row_next) |row| {
+        viewer_data.row_cur = row;
+        row_next = null;
     }
-    const dir_entries: []DirEntry = blk: {
-        const store = viewer_data.fs_store;
-        const entry_cur = viewer_data.entry_cur;
-        if (entry_cur.children_count == 0 or @atomicLoad(u8, &entry_cur.lock_this, .acquire) != 0) {
-            break :blk &[_]DirEntry{};
-        }
-        const children = store.entries[entry_cur.children_start..][0..entry_cur.children_count];
-        const dir_entries = try frame_arena_alloc.alloc(DirEntry, children.len);
-        for (children, dir_entries) |*child, *dir_entry| {
-            dir_entry.* = DirEntry{
-                .name = @ptrCast(child.name[0..child.name_len]),
-                .size_bytes = child.byte_count,
-                .fs_store_entry_ptr = child,
-            };
-        }
-        std.sort.heap(DirEntry, dir_entries, {}, DirEntry.gt_than);
-        break :blk dir_entries;
-    };
+    const dir_entries = try viewer_dir_entries(viewer_data.row_cur);
 
     const page_select_id = clay.ElementId.ID("Page_Select");
     clay.UI()(.{
@@ -338,6 +324,58 @@ fn render_viewer(viewer_data: *Page.ViewerData) !void {
         render_top_bar(viewer_data);
         render_dir_entries(viewer_data, dir_entries);
     });
+}
+
+/// Child directories come from the index, which keeps their totals current
+/// while the scan runs. Files come from a live listing, re-read whenever the
+/// current directory changes.
+fn viewer_dir_entries(row: u32) ![]DirEntry {
+    if (listing_row != row) {
+        if (index.row_path(row, .absolute, &listing_path_buffer)) |path| {
+            listing.read(path.ptr);
+        } else {
+            listing.status = .open_failed;
+            listing.entry_count = 0;
+            listing.rest = .{};
+        }
+        listing_row = row;
+    }
+
+    var child_count: usize = 0;
+    var child = index.row_first_child(row);
+    while (child != fs_index.Index.row_none) : (child = index.next_sibling[child]) child_count += 1;
+
+    const rest_count: usize = if (listing.rest.count > 0) 1 else 0;
+    const dir_entries = try frame_arena_alloc.alloc(DirEntry, child_count + listing.entry_count + rest_count);
+    var dir_entry_count: usize = 0;
+    child = index.row_first_child(row);
+    while (child != fs_index.Index.row_none) : (child = index.next_sibling[child]) {
+        dir_entries[dir_entry_count] = .{
+            .name = index.row_name(child),
+            .size_bytes = @atomicLoad(u64, &index.size_blocks[child], .monotonic) * 512,
+            .row = child,
+        };
+        dir_entry_count += 1;
+    }
+    for (listing.entries[0..listing.entry_count]) |*entry| {
+        dir_entries[dir_entry_count] = .{
+            .name = listing.entry_name(entry),
+            .size_bytes = entry.size_blocks * 512,
+            .row = fs_index.Index.row_none,
+        };
+        dir_entry_count += 1;
+    }
+    if (rest_count > 0) {
+        dir_entries[dir_entry_count] = .{
+            .name = try std.fmt.allocPrint(frame_arena_alloc, "{d} more files", .{listing.rest.count}),
+            .size_bytes = listing.rest.size_blocks * 512,
+            .row = fs_index.Index.row_none,
+        };
+        dir_entry_count += 1;
+    }
+    std.debug.assert(dir_entry_count == dir_entries.len);
+    std.sort.pdq(DirEntry, dir_entries, {}, DirEntry.gt_than);
+    return dir_entries;
 }
 
 fn render_dir_entries(viewer_data: *Page.ViewerData, dir_entries: []DirEntry) void {
@@ -407,8 +445,8 @@ fn render_dir_entries(viewer_data: *Page.ViewerData, dir_entries: []DirEntry) vo
                 clay.UI()(.{ .layout = .{ .sizing = .{ .h = .fixed(top_spacer_height), .w = .grow } } })({});
             }
 
-            for (dir_entries[start_index..end_index], start_index..) |entry, index| {
-                render_dir_entry(viewer_data, entry, index);
+            for (dir_entries[start_index..end_index], start_index..) |entry, entry_index| {
+                render_dir_entry(viewer_data, entry, entry_index);
             }
 
             if (bottom_spacer_height > 0) {
@@ -435,9 +473,9 @@ fn render_dir_entries(viewer_data: *Page.ViewerData, dir_entries: []DirEntry) vo
     });
 }
 
-fn render_dir_entry(viewer_data: *Page.ViewerData, entry: DirEntry, index: usize) void {
+fn render_dir_entry(viewer_data: *Page.ViewerData, entry: DirEntry, entry_index: usize) void {
     clay.UI()(.{
-        .id = clay.ElementId.IDI("DirEntry", @intCast(index)),
+        .id = clay.ElementId.IDI("DirEntry", @intCast(entry_index)),
         .layout = .{
             .padding = clay.Padding.all(8),
             .direction = .left_to_right,
@@ -460,7 +498,8 @@ fn render_dir_entry(viewer_data: *Page.ViewerData, entry: DirEntry, index: usize
         clay.text(size_str, .{ .letter_spacing = 4, .wrap_mode = .none });
         clay.UI()(.{ .layout = .{ .sizing = .{ .w = .fixed(20) } } })({});
 
-        const nav_button_id = clay.ElementId.IDI("Dir_Entry_Nav_Button", @intCast(index));
+        const nav_button_id = clay.ElementId.IDI("Dir_Entry_Nav_Button", @intCast(entry_index));
+        const is_directory = entry.row != fs_index.Index.row_none;
 
         clay.UI()(.{
             .id = nav_button_id,
@@ -469,16 +508,18 @@ fn render_dir_entry(viewer_data: *Page.ViewerData, entry: DirEntry, index: usize
                 .child_alignment = .{ .x = .center },
                 .padding = clay.Padding.axes(4, 8),
             },
-            .background_color = ui.rl_color_to_arr(rl.Color.sky_blue),
+            .background_color = if (is_directory) ui.rl_color_to_arr(rl.Color.sky_blue) else .{ 0, 0, 0, 0 },
             .corner_radius = clay.CornerRadius.all(4),
         })({
-            if (is_clicked(nav_button_id)) {
-                entry_next = entry.fs_store_entry_ptr;
-                viewer_data.nav_stack.append(alloc_state, entry.fs_store_entry_ptr) catch |err| {
-                    std.debug.print("ERROR: failed to append nav stack entry: {any}\n", .{err});
-                };
+            if (is_directory) {
+                if (is_clicked(nav_button_id)) {
+                    row_next = entry.row;
+                    viewer_data.nav_stack.append(alloc_state, entry.row) catch |err| {
+                        std.debug.print("ERROR: failed to append nav stack entry: {any}\n", .{err});
+                    };
+                }
+                clay.text("->", .{ .letter_spacing = 4 });
             }
-            clay.text("->", .{ .letter_spacing = 4 });
         });
     });
 }
@@ -519,9 +560,8 @@ fn render_top_bar(viewer_data: *Page.ViewerData) void {
 }
 
 fn render_breadcrumbs(viewer_data: *Page.ViewerData) void {
-    for (viewer_data.nav_stack.items, 0..) |crumb_entry, crumb_render_idx| {
-        const crumb_is_current = crumb_entry == viewer_data.entry_cur;
-        const crumb_is_root = crumb_entry == viewer_data.fs_store.root_entry_ptr;
+    for (viewer_data.nav_stack.items, 0..) |crumb_row, crumb_render_idx| {
+        const crumb_is_current = crumb_row == viewer_data.row_cur;
         const crumb_button_id = clay.ElementId.IDI("Breadcrumb_Item", @intCast(crumb_render_idx));
 
         clay.UI()(.{
@@ -534,12 +574,12 @@ fn render_breadcrumbs(viewer_data: *Page.ViewerData) void {
             .corner_radius = clay.CornerRadius.all(3),
         })({
             if (is_hovered(crumb_button_id) and rl.isMouseButtonPressed(.left) and !crumb_is_current) {
-                viewer_data.entry_cur = crumb_entry;
-                while (viewer_data.nav_stack.items.len > 0 and viewer_data.nav_stack.items[viewer_data.nav_stack.items.len - 1] != crumb_entry) {
+                viewer_data.row_cur = crumb_row;
+                while (viewer_data.nav_stack.items.len > 0 and viewer_data.nav_stack.items[viewer_data.nav_stack.items.len - 1] != crumb_row) {
                     _ = viewer_data.nav_stack.pop();
                 }
             }
-            const crumb_name = if (crumb_is_root) viewer_data.path else crumb_entry.name[0..crumb_entry.name_len];
+            const crumb_name = index.row_name(crumb_row);
 
             clay.text(crumb_name, .{
                 .letter_spacing = 2,
@@ -566,9 +606,11 @@ fn is_hovered(id: clay.ElementId) bool {
 }
 
 pub const DirEntry = struct {
-    name: [:0]const u8,
+    name: []const u8,
+    /// Disk usage: allocated blocks, matching `du`.
     size_bytes: u64,
-    fs_store_entry_ptr: *fs_index.FS_Store.Entry,
+    /// The index row of a directory, or `row_none` for a file.
+    row: u32,
 
     pub fn gt_than(_: void, lhs: DirEntry, rhs: DirEntry) bool {
         return lhs.size_bytes > rhs.size_bytes or

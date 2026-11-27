@@ -54,6 +54,8 @@ row_cursor: std.atomic.Value(u32),
 name_bytes_used: std.atomic.Value(u32),
 cancelled: std.atomic.Value(bool),
 
+/// Entries scanned so far, for progress display. Updated once per directory.
+entries_scanned: std.atomic.Value(u64),
 /// Rows that could not be stored because the row or name budget was exhausted.
 /// Their subtrees are missing from the totals.
 rows_dropped: std.atomic.Value(u32),
@@ -137,6 +139,7 @@ pub fn init(index: *Index, gpa: std.mem.Allocator, options: Options) !void {
         .row_cursor = .init(0),
         .name_bytes_used = .init(0),
         .cancelled = .init(false),
+        .entries_scanned = .init(0),
         .rows_dropped = .init(0),
         .error_count = .init(0),
         .hardlinks_overflowed = .init(false),
@@ -169,17 +172,17 @@ pub fn deinit(index: *Index, gpa: std.mem.Allocator) void {
     index.* = undefined;
 }
 
-/// Starts scanning `root_path` on the worker threads. Rows become readable as
+/// Starts scanning `path` on the worker threads. Rows become readable as
 /// they are queued; totals of a row are final once its state is `complete`.
-pub fn scan_start(index: *Index, root_path: []const u8) !void {
+pub fn scan_start(index: *Index, path: []const u8) !void {
     assert(index.root_fd == -1);
-    assert(root_path.len > 0);
-    if (root_path.len >= path_bytes_max) return error.NameTooLong;
+    assert(path.len > 0);
+    if (path.len >= path_bytes_max) return error.NameTooLong;
 
     index.reset();
-    @memcpy(index.root_path_buffer[0..root_path.len], root_path);
-    index.root_path_buffer[root_path.len] = 0;
-    index.root_path_length = @intCast(root_path.len);
+    @memcpy(index.root_path_buffer[0..path.len], path);
+    index.root_path_buffer[path.len] = 0;
+    index.root_path_length = @intCast(path.len);
 
     const root_path_z: [*:0]const u8 = @ptrCast(&index.root_path_buffer);
     const fd = try open_directory(linux.AT.FDCWD, root_path_z, 0);
@@ -228,7 +231,7 @@ pub fn row_state(index: *const Index, row: u32) State {
 
 pub fn row_name(index: *const Index, row: u32) []const u8 {
     assert(row < index.row_count_used());
-    if (row == 0) return index.root_path_buffer[0..index.root_path_length];
+    if (row == 0) return index.root_path();
     return index.names[index.name_offset[row]..][0..index.name_length[row]];
 }
 
@@ -252,6 +255,7 @@ fn reset(index: *Index) void {
     index.row_cursor.store(0, .release);
     index.name_bytes_used.store(0, .release);
     index.cancelled.store(false, .release);
+    index.entries_scanned.store(0, .release);
     index.rows_dropped.store(0, .release);
     index.error_count.store(0, .release);
     index.hardlinks_overflowed.store(false, .release);
@@ -301,7 +305,6 @@ fn row_write(index: *Index, row: u32, init_values: RowInit) void {
 const Worker = struct {
     getdents_buffer: [getdents_buffer_size]u8 align(8),
     path_buffer: [path_bytes_max]u8,
-    path_rows: [depth_max]u32,
 };
 
 fn worker_main(index: *Index) void {
@@ -449,6 +452,7 @@ fn worker_drop_child(index: *Index, row: u32) void {
 }
 
 fn worker_finish_directory(index: *Index, row: u32, totals: Totals) void {
+    _ = index.entries_scanned.fetchAdd(totals.entry_count, .monotonic);
     index.worker_finish_directory_totals(row, totals);
     index.row_complete_one(row);
 }
@@ -492,42 +496,67 @@ fn row_complete_one(index: *Index, row_first: u32) void {
 /// Opens the directory of `row` relative to the root descriptor. Returns null,
 /// with the row flagged, when the path is too long or the open fails.
 fn worker_open_row(index: *Index, worker: *Worker, row: u32) ?i32 {
-    if (row == 0) return open_directory(index.root_fd, ".", resolve_contained) catch {
+    assert(row < index.state.len);
+    const path = index.row_path(row, .relative, &worker.path_buffer) orelse {
+        index.flag_set(row, Flag.path_too_long);
+        return null;
+    };
+    return open_directory(index.root_fd, path.ptr, resolve_contained) catch {
         index.flag_set(row, Flag.open_failed);
         return null;
     };
+}
 
+pub const PathBase = enum { relative, absolute };
+
+/// Writes the path of `row` into `buffer`, NUL terminated, either relative to
+/// the scan root or absolute. Returns null when it does not fit. The path is
+/// written back to front from parent links, so no stack of rows is needed.
+pub fn row_path(index: *const Index, row: u32, base: PathBase, buffer: []u8) ?[:0]u8 {
+    assert(row < index.state.len);
+    assert(buffer.len > 0);
+    if (row == 0) {
+        const root: []const u8 = if (base == .absolute) index.root_path() else ".";
+        if (root.len + 1 > buffer.len) return null;
+        @memcpy(buffer[0..root.len], root);
+        buffer[root.len] = 0;
+        return buffer[0..root.len :0];
+    }
+    // The root path without trailing separators, so "/" contributes nothing.
+    const prefix = if (base == .absolute) std.mem.trimRight(u8, index.root_path(), "/") else "";
+
+    // Each component costs its name plus one separator. A relative path has
+    // no leading separator; an absolute path puts one after the prefix.
+    var length: usize = prefix.len;
     var depth: u32 = 0;
     var cursor = row;
     while (cursor != 0) : (cursor = index.parent[cursor]) {
-        if (depth == depth_max) {
-            index.flag_set(row, Flag.path_too_long);
-            return null;
-        }
-        worker.path_rows[depth] = cursor;
+        if (depth == depth_max) return null;
         depth += 1;
+        length += @as(usize, index.name_length[cursor]) + 1;
     }
-    assert(depth > 0);
+    if (base == .relative) length -= 1;
+    if (length + 1 > buffer.len) return null;
 
-    var length: usize = 0;
-    while (depth > 0) {
-        depth -= 1;
-        const name = index.row_name(worker.path_rows[depth]);
-        // One byte for the separator or terminator.
-        if (length + name.len + 1 > worker.path_buffer.len) {
-            index.flag_set(row, Flag.path_too_long);
-            return null;
+    buffer[length] = 0;
+    var position = length;
+    cursor = row;
+    while (cursor != 0) : (cursor = index.parent[cursor]) {
+        const name = index.names[index.name_offset[cursor]..][0..index.name_length[cursor]];
+        position -= name.len;
+        @memcpy(buffer[position..][0..name.len], name);
+        if (position > prefix.len) {
+            position -= 1;
+            buffer[position] = '/';
         }
-        @memcpy(worker.path_buffer[length..][0..name.len], name);
-        length += name.len;
-        worker.path_buffer[length] = if (depth > 0) '/' else 0;
-        length += 1;
     }
-    const path: [*:0]const u8 = @ptrCast(&worker.path_buffer);
-    return open_directory(index.root_fd, path, resolve_contained) catch {
-        index.flag_set(row, Flag.open_failed);
-        return null;
-    };
+    assert(position == prefix.len);
+    @memcpy(buffer[0..prefix.len], prefix);
+    return buffer[0..length :0];
+}
+
+pub fn root_path(index: *const Index) []const u8 {
+    return index.root_path_buffer[0..index.root_path_length];
 }
 
 fn flag_set(index: *Index, row: u32, flag: u8) void {
@@ -690,6 +719,7 @@ test "scan totals match an independent reference walk" {
     });
     // Root, a, a/b, a/b/c, empty, wide.
     try testing.expectEqual(@as(u32, 6), index.row_count_used());
+    try testing.expectEqual(reference.entry_count, index.entries_scanned.load(.acquire));
     try testing.expectEqual(@as(u32, 0), index.rows_dropped.load(.acquire));
     try testing.expectEqual(@as(u32, 0), index.error_count.load(.acquire));
     try testing.expect(!index.hardlinks_overflowed.load(.acquire));
@@ -770,4 +800,30 @@ fn test_row_find(index: *const Index, parent: u32, name: []const u8) ?u32 {
         if (std.mem.eql(u8, index.row_name(child), name)) return child;
     }
     return null;
+}
+
+test "row paths rebuild relative and absolute paths from parent links" {
+    var temp = testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    try test_tree_create(temp.dir);
+    const root = try temp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root);
+
+    var index: Index = undefined;
+    try index.init(testing.allocator, test_options);
+    defer index.deinit(testing.allocator);
+    try test_scan(&index, root);
+
+    const a = test_row_find(&index, 0, "a").?;
+    const c = test_row_find(&index, test_row_find(&index, a, "b").?, "c").?;
+    var buffer: [path_bytes_max]u8 = undefined;
+    try testing.expectEqualStrings(".", index.row_path(0, .relative, &buffer).?);
+    try testing.expectEqualStrings(root, index.row_path(0, .absolute, &buffer).?);
+    try testing.expectEqualStrings("a/b/c", index.row_path(c, .relative, &buffer).?);
+    const absolute = try std.fs.path.join(testing.allocator, &.{ root, "a/b/c" });
+    defer testing.allocator.free(absolute);
+    try testing.expectEqualStrings(absolute, index.row_path(c, .absolute, &buffer).?);
+    // Too small for "a/b/c" plus its terminator.
+    try testing.expectEqual(null, index.row_path(c, .relative, buffer[0..5]));
+    try testing.expectEqualStrings("a/b/c", index.row_path(c, .relative, buffer[0..6]).?);
 }

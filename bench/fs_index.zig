@@ -8,7 +8,7 @@
 //! run, which needs passwordless sudo and slows the whole host.
 
 const std = @import("std");
-const Index = @import("index");
+const Index = @import("fs-index").Index;
 
 pub fn main() !void {
     var gpa_state: std.heap.DebugAllocator(.{}) = .init;
