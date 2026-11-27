@@ -19,6 +19,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
 
     const optimize = b.standardOptimizeOption(.{});
+    // Zig 0.15's self-hosted linker rejects the R_X86_64_PC64 relocations in
+    // current glibc startup objects, so every artifact links with LLD.
+    const use_llvm = true;
 
     const test_step = b.step("test", "Run all tests");
     const check_step = b.step("check", "Run all checks");
@@ -30,7 +33,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const index_test = b.addRunArtifact(b.addTest(.{ .root_module = index_mod }));
+    const index_test = b.addRunArtifact(b.addTest(.{
+        .root_module = index_mod,
+        .use_llvm = use_llvm,
+        .use_lld = use_llvm,
+    }));
     b.step("test:index", "Run index engine tests").dependOn(&index_test.step);
     test_step.dependOn(&index_test.step);
 
@@ -40,7 +47,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     bench_index_mod.addImport("index", index_mod);
-    const bench_index_exe = b.addExecutable(.{ .name = "bench-fs-index", .root_module = bench_index_mod });
+    const bench_index_exe = b.addExecutable(.{
+        .name = "bench-fs-index",
+        .root_module = bench_index_mod,
+        .use_llvm = use_llvm,
+        .use_lld = use_llvm,
+    });
     b.step("bench-index", "Build the index benchmark").dependOn(&b.addInstallArtifact(bench_index_exe, .{}).step);
 
     var modules: [mod_defs.len]*std.Build.Module = undefined;
@@ -56,9 +68,13 @@ pub fn build(b: *std.Build) void {
         exes[i] = if (mod_def.exe_name) |name| b.addExecutable(.{
             .name = name,
             .root_module = mod,
+            .use_llvm = use_llvm,
+            .use_lld = use_llvm,
         }) else null;
         const mod_test_step = b.addTest(.{
             .root_module = mod,
+            .use_llvm = use_llvm,
+            .use_lld = use_llvm,
         });
         const run_test_cmd = b.addRunArtifact(mod_test_step);
         test_step.dependOn(&run_test_cmd.step);
@@ -70,6 +86,8 @@ pub fn build(b: *std.Build) void {
         const check_exe = b.addExecutable(.{
             .name = b.fmt("check-{s}", .{mod_def.name}),
             .root_module = mod,
+            .use_llvm = use_llvm,
+            .use_lld = use_llvm,
         });
         check_step.dependOn(&check_exe.step);
     }

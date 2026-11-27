@@ -341,7 +341,7 @@ const Color = struct {
     }
 
     pub fn eql(a: Color, b: Color) bool {
-        return a.r == b.r and a.g == b.b and a.g == b.g and a.a == b.a;
+        return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a;
     }
 };
 
@@ -651,7 +651,7 @@ pub fn begin_build(screen_w: u16, screen_h: u16, dt: f32) *Box {
     g.active = true;
 
     const root_box = build_box("root###", .{});
-    root_box.pref_size = .{ Size.cells(@floatFromInt(screen_w), 1), Size.cells(@floatFromInt(screen_h), 1) };
+    root_box.pref_size = .{ Size.pixels(@floatFromInt(screen_w), 1), Size.pixels(@floatFromInt(screen_h), 1) };
     root_box.fixed_size = .{ @floatFromInt(screen_w), @floatFromInt(screen_h) };
     push_parent(root_box);
     g.root = root_box;
@@ -975,12 +975,12 @@ pub fn push_parent_box(string: []const u8, extra_flags: BoxFlags) *Box {
 pub fn spacer(comptime axis: Axis, amount: f32) void {
     switch (axis) {
         .x => {
-            next_width(.cells(amount, 1));
-            next_height(.cells(1, 1));
+            next_width(.pixels(amount, 1));
+            next_height(.pixels(1, 1));
         },
         .y => {
             next_width(.pct(1, 0));
-            next_height(.cells(amount, 1));
+            next_height(.pixels(amount, 1));
         },
     }
     _ = build_box("", .{});
@@ -1088,7 +1088,7 @@ test "build_box applies stack tops and auto-pops set_next" {
     try std.testing.expectEqual(@as(f32, 20), b.pref_size[0].value);
 
     // set_next values should be gone, push values remain
-    try std.testing.expect(Color.eql(top_stack(.bg_color), .{ .ansi = .red }));
+    try std.testing.expect(Color.eql(top_stack(.bg_color), .default));
     try std.testing.expectEqual(Size.pixels(10, 1).value, top_stack(.pref_width).value);
 }
 
