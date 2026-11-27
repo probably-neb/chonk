@@ -88,13 +88,21 @@ pub const Flag = struct {
     pub const stat_failed: u8 = 1 << 1;
     pub const children_dropped: u8 = 1 << 2;
     pub const path_too_long: u8 = 1 << 3;
+    pub const name_too_long: u8 = 1 << 4;
 };
 
 pub const row_none: u32 = std.math.maxInt(u32);
+/// Longest name a row can store. Linux filesystems cap names at 255 bytes, but
+/// a few (ntfs3, vfat with utf8) can return longer UTF-8 names; directories
+/// with such names are dropped and flagged, files are counted normally.
+pub const name_length_max = std.math.maxInt(u8);
 pub const worker_count_max = 64;
 const path_bytes_max = std.fs.max_path_bytes;
 /// A path of `path_bytes_max` bytes holds at most this many components.
 const depth_max = path_bytes_max / 2;
+/// Rows exist one level below the deepest openable directory: a directory at
+/// `depth_max` is enumerated, and its subdirectories get rows that fail to open.
+const row_depth_max = depth_max + 1;
 const getdents_buffer_size = 64 * 1024;
 const hardlink_probe_max = 32;
 const worker_stack_size = 256 * 1024;
@@ -115,7 +123,10 @@ comptime {
 
 pub fn init(index: *Index, gpa: std.mem.Allocator, options: Options) !void {
     assert(options.row_count_max > 0);
-    assert(options.row_count_max < row_none);
+    // Workers reserve before checking, so the row and name counters can pass
+    // their budgets by one reservation per worker; keep that clear of overflow.
+    assert(options.row_count_max <= row_none - worker_count_max);
+    assert(options.name_bytes_max <= std.math.maxInt(u32) - worker_count_max * name_length_max);
     assert(std.math.isPowerOfTwo(options.hardlink_slot_count));
     assert(options.worker_count > 0);
     assert(options.worker_count <= worker_count_max);
@@ -186,13 +197,14 @@ pub fn scan_start(index: *Index, path: []const u8) !void {
 
     const root_path_z: [*:0]const u8 = @ptrCast(&index.root_path_buffer);
     const fd = try open_directory(linux.AT.FDCWD, root_path_z, 0);
-    errdefer _ = linux.close(fd);
-
     var stat: linux.Statx = undefined;
     const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, statx_mask, &stat);
-    if (linux.E.init(rc) != .SUCCESS) return error.RootStatFailed;
-    if (stat.mask & statx_mount_id == 0) return error.MountIdUnsupported;
-
+    const stat_failed = linux.E.init(rc) != .SUCCESS;
+    if (stat_failed or stat.mask & statx_mount_id == 0) {
+        _ = linux.close(fd);
+        return if (stat_failed) error.RootStatFailed else error.MountIdUnsupported;
+    }
+    // From here the descriptor belongs to the index and `scan_join` closes it.
     index.root_fd = fd;
     index.root_mount_id = statx_mount_id_get(&stat);
     index.row_write(0, .{
@@ -360,6 +372,9 @@ fn worker_scan_directory(index: *Index, worker: *Worker, row: u32) void {
     defer _ = linux.close(fd);
 
     while (true) {
+        // Checked per batch so cancelling waits for at most one batch of statx
+        // calls, not a whole directory of millions of entries.
+        if (index.cancelled.load(.acquire)) break;
         const rc = linux.getdents64(fd, &worker.getdents_buffer, worker.getdents_buffer.len);
         if (linux.E.init(rc) != .SUCCESS) {
             index.flag_set(row, Flag.open_failed);
@@ -397,8 +412,13 @@ fn worker_scan_entries(index: *Index, row: u32, fd: i32, buffer: []const u8, tot
 
         totals.entry_count += 1;
         if (stat.mode & linux.S.IFMT == linux.S.IFDIR) {
+            if (name.len > name_length_max) {
+                index.flag_set(row, Flag.name_too_long);
+                index.worker_drop_child(row);
+                continue;
+            }
             index.worker_add_child(row, name, &stat);
-        } else if (stat.nlink > 1 and !index.hardlink_first(stat.ino)) {
+        } else if (stat.nlink > 1 and !index.hardlink_first(hardlink_key(&stat))) {
             // Another name of an inode already counted.
         } else {
             totals.size_bytes += stat.size;
@@ -413,18 +433,19 @@ fn worker_scan_entries(index: *Index, row: u32, fd: i32, buffer: []const u8, tot
 /// and decrement it first.
 fn worker_add_child(index: *Index, row: u32, name: []const u8, stat: *const linux.Statx) void {
     assert(name.len > 0);
-    assert(name.len <= std.math.maxInt(u8));
+    assert(name.len <= name_length_max);
 
     // The name is reserved before the row, so a row that is reserved is
     // always written and queued; a worker waiting on it is never stranded.
     // Checking before adding keeps both counters from growing without bound.
     const name_length: u32 = @intCast(name.len);
-    const names_full = index.name_bytes_used.load(.monotonic) + name_length > index.names.len;
+    const name_bytes_used: u64 = index.name_bytes_used.load(.monotonic);
+    const names_full = name_bytes_used + name_length > index.names.len;
     const rows_full = index.row_count.load(.monotonic) >= index.state.len;
     if (names_full or rows_full) return index.worker_drop_child(row);
 
     const name_offset = index.name_bytes_used.fetchAdd(name_length, .monotonic);
-    if (name_offset + name_length > index.names.len) return index.worker_drop_child(row);
+    if (@as(u64, name_offset) + name_length > index.names.len) return index.worker_drop_child(row);
     const child = index.row_count.fetchAdd(1, .monotonic);
     if (child >= index.state.len) return index.worker_drop_child(row);
     @memcpy(index.names[name_offset..][0..name.len], name);
@@ -471,7 +492,8 @@ fn worker_finish_directory_totals(index: *Index, row: u32, totals: Totals) void 
 fn row_complete_one(index: *Index, row_first: u32) void {
     var row = row_first;
     var depth: u32 = 0;
-    while (depth <= depth_max) : (depth += 1) {
+    // The cascade visits a row at each depth from `row_first` up to the root.
+    while (depth <= row_depth_max) : (depth += 1) {
         assert(row < index.state.len);
         const pending_before = @atomicRmw(u32, &index.pending[row], .Sub, 1, .acq_rel);
         assert(pending_before > 0);
@@ -565,8 +587,21 @@ fn flag_set(index: *Index, row: u32, flag: u8) void {
     _ = index.error_count.fetchAdd(1, .monotonic);
 }
 
-/// Returns true the first time an inode is seen, so each hard-linked inode is
-/// counted once. Lock free: slots go from zero to an inode number exactly once.
+/// Identifies an inode across the devices one mount can span (btrfs and
+/// bcachefs subvolumes reuse inode numbers). Device and inode are mixed into
+/// 64 bits; for a million hard-linked inodes the chance of any collision is
+/// below one in ten million, and a collision undercounts one file.
+fn hardlink_key(stat: *const linux.Statx) u64 {
+    const device = (@as(u64, stat.dev_major) << 32) | stat.dev_minor;
+    var key = stat.ino ^ (device *% 0x9E3779B97F4A7C15);
+    key ^= key >> 31;
+    key *%= 0xBF58476D1CE4E5B9;
+    key ^= key >> 29;
+    return key;
+}
+
+/// Returns true the first time a key is seen, so each hard-linked inode is
+/// counted once. Lock free: slots go from zero to a key exactly once.
 fn hardlink_first(index: *Index, inode: u64) bool {
     assert(std.math.isPowerOfTwo(index.hardlink_inodes.len));
     if (inode == 0) return true; // Zero marks an empty slot.
@@ -616,7 +651,9 @@ fn open_directory(dir_fd: i32, path: [*:0]const u8, resolve: u64) !i32 {
         .NOTDIR => error.NotDir,
         .XDEV => error.CrossesMount,
         .NOSYS => error.Openat2Unsupported,
-        else => |errno| std.posix.unexpectedErrno(errno),
+        // ELOOP (a symlink swapped in mid-scan), EMFILE, ENOMEM, EIO, ESTALE:
+        // all mean this directory cannot be read right now.
+        else => error.OpenFailed,
     };
 }
 
@@ -826,4 +863,33 @@ test "row paths rebuild relative and absolute paths from parent links" {
     // Too small for "a/b/c" plus its terminator.
     try testing.expectEqual(null, index.row_path(c, .relative, buffer[0..5]));
     try testing.expectEqualStrings("a/b/c", index.row_path(c, .relative, buffer[0..6]).?);
+}
+
+test "scan of a chain deeper than any openable path completes" {
+    // 2049 one-byte components: the deepest openable directory is 2048 deep,
+    // its child is recorded but cannot be opened, and completion must still
+    // cascade from that row to the root.
+    var temp = testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    var dir = try temp.dir.openDir(".", .{});
+    var level: u32 = 0;
+    while (level < depth_max + 1) : (level += 1) {
+        try dir.makeDir("a");
+        const next = try dir.openDir("a", .{});
+        dir.close();
+        dir = next;
+    }
+    dir.close();
+    const root = try temp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root);
+
+    var options = test_options;
+    options.row_count_max = 4096;
+    var index: Index = undefined;
+    try index.init(testing.allocator, options);
+    defer index.deinit(testing.allocator);
+    try test_scan(&index, root);
+
+    try testing.expectEqual(depth_max + 2, index.row_count_used());
+    try testing.expectEqual(@as(u32, 1), index.error_count.load(.acquire));
 }

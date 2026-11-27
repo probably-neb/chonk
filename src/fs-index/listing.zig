@@ -135,10 +135,11 @@ fn read_entries(listing: *Listing, fd: i32, mount_id: u64, buffer: []const u8) v
 
 fn read_entry_add(listing: *Listing, name: []const u8, stat: *const linux.Statx) void {
     assert(name.len > 0);
-    assert(name.len <= std.math.maxInt(u8));
     const entries_full = listing.entry_count == listing.entries.len;
     const names_full = listing.name_bytes_used + name.len > listing.names.len;
-    if (entries_full or names_full) {
+    // A few filesystems (ntfs3, vfat with utf8) return names past 255 bytes.
+    const name_too_long = name.len > std.math.maxInt(u8);
+    if (entries_full or names_full or name_too_long) {
         listing.rest.count += 1;
         listing.rest.size_bytes += stat.size;
         listing.rest.size_blocks += stat.blocks;

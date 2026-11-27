@@ -116,7 +116,6 @@ pub fn main() anyerror!void {
                     alloc_state.free(viewer_data.path);
                 },
             }
-            const page_prev = page_current;
             page_current = pn;
             switch (pn) {
                 .select => {},
@@ -124,7 +123,9 @@ pub fn main() anyerror!void {
                     index.scan_start(pn.viewer.path) catch |err| {
                         std.debug.print("ERROR: failed to scan {s}: {any}\n", .{ pn.viewer.path, err });
                         alloc_state.free(pn.viewer.path);
-                        page_current = page_prev;
+                        // The previous page was torn down above, so fall back
+                        // to selection rather than restoring it.
+                        page_current = Page.create_select();
                         break :page_swap;
                     };
                     page_current.viewer.nav_stack.append(alloc_state, 0) catch unreachable;
@@ -341,14 +342,18 @@ fn viewer_dir_entries(row: u32) ![]DirEntry {
         listing_row = row;
     }
 
+    // Workers push new children at the head while a directory is enumerated,
+    // so both walks start from one snapshot of the head; everything reachable
+    // from it is fully published and its links never change.
+    const child_head = index.row_first_child(row);
     var child_count: usize = 0;
-    var child = index.row_first_child(row);
+    var child = child_head;
     while (child != fs_index.Index.row_none) : (child = index.next_sibling[child]) child_count += 1;
 
     const rest_count: usize = if (listing.rest.count > 0) 1 else 0;
     const dir_entries = try frame_arena_alloc.alloc(DirEntry, child_count + listing.entry_count + rest_count);
     var dir_entry_count: usize = 0;
-    child = index.row_first_child(row);
+    child = child_head;
     while (child != fs_index.Index.row_none) : (child = index.next_sibling[child]) {
         dir_entries[dir_entry_count] = .{
             .name = index.row_name(child),
