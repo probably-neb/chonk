@@ -23,6 +23,26 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
     const check_step = b.step("check", "Run all checks");
 
+    // The index engine has no dependencies, so it builds, tests and benchmarks
+    // without the UI stack.
+    const index_mod = b.createModule(.{
+        .root_source_file = b.path("src/fs-index/index.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const index_test = b.addRunArtifact(b.addTest(.{ .root_module = index_mod }));
+    b.step("test:index", "Run index engine tests").dependOn(&index_test.step);
+    test_step.dependOn(&index_test.step);
+
+    const bench_index_mod = b.createModule(.{
+        .root_source_file = b.path("bench/fs_index.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_index_mod.addImport("index", index_mod);
+    const bench_index_exe = b.addExecutable(.{ .name = "bench-fs-index", .root_module = bench_index_mod });
+    b.step("bench-index", "Build the index benchmark").dependOn(&b.addInstallArtifact(bench_index_exe, .{}).step);
+
     var modules: [mod_defs.len]*std.Build.Module = undefined;
     var exes: [mod_defs.len]?*std.Build.Step.Compile = .{null} ** mod_defs.len;
 
