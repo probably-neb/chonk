@@ -1,674 +1,627 @@
 const std = @import("std");
-const Thread = std.Thread;
-const Allocator = std.mem.Allocator;
-
+const assert = std.debug.assert;
+const rl = @import("raylib");
 const fs_index = @import("fs-index");
 const text = @import("text");
 const ui = @import("ui");
+const Index = fs_index.Index;
+const Color = ui.Color;
 
-const rl = @import("raylib");
-const rgui = @import("raygui");
-const clay = @import("clay");
-
-const alloc_state = std.heap.page_allocator;
-var frame_arena = std.heap.ArenaAllocator.init(alloc_state);
-pub const frame_arena_alloc: Allocator = frame_arena.allocator();
-
-var page_current: Page = Page.create_select();
-var page_next: ?Page = null;
-var row_next: ?u32 = null;
-
-var index: fs_index.Index = undefined;
-var listing: fs_index.Listing = undefined;
-var listing_row: u32 = fs_index.Index.row_none;
-var listing_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-var io: std.Io = undefined;
-var environ_map: *const std.process.Environ.Map = undefined;
-const screenWidth = 600;
-const screenHeight = 800;
-
-var win_dims: clay.Dimensions = .{
-    .w = @floatFromInt(screenWidth),
-    .h = @floatFromInt(screenHeight),
+const theme = struct {
+    const background: Color = .hex(0xf4f4f5);
+    const surface: Color = .hex(0xffffff);
+    const border: Color = .hex(0xe4e4e7);
+    const foreground: Color = .hex(0x18181b);
+    const muted: Color = .hex(0x71717a);
+    const accent: Color = .hex(0x2563eb);
+    const danger: Color = .hex(0xdc2626);
+    const hover: Color = .hex(0xf1f1f3);
+    const font_title_px = 30;
+    const font_body_px = 17;
+    const font_small_px = 14;
+    const radius_px = 8;
+    const header_height_px = 52;
+    const row_height_px = 40;
+    const gap_px = 16;
 };
 
-const Page = union(enum) {
-    select: struct {
-        paths: ?[]fs_index.TopLevelPath = null,
-    },
-    viewer: struct {
-        path: [:0]const u8,
-        row_cur: u32 = 0,
-        nav_stack: std.ArrayList(u32) = .empty,
-        dbg: struct {
-            files_indexed_prev: u64 = 0,
-        } = .{},
-    },
+const listing_entry_count_max = 1 << 16;
+const directory_entry_count_max = 1 << 16;
+const entry_count_max = directory_entry_count_max + listing_entry_count_max + 2;
+const nav_depth_max = 4096;
+const path_bytes_max = std.Io.Dir.max_path_bytes;
+const list_overscan_rows = 4;
 
-    const ViewerData = @FieldType(Page, "viewer");
-    const SelectData = @FieldType(Page, "select");
+const EntryKind = enum { directory, file, rest };
 
-    pub fn create_viewer(path: [:0]const u8) Page {
-        return .{ .viewer = .{ .path = path } };
-    }
-    pub fn create_select() Page {
-        return .{ .select = .{} };
+const Entry = struct {
+    name: []const u8,
+    disk_usage_bytes: u64,
+    row: u32,
+    kind: EntryKind,
+
+    fn greater(_: void, a: Entry, b: Entry) bool {
+        if (a.disk_usage_bytes > b.disk_usage_bytes) return true;
+        if (a.disk_usage_bytes < b.disk_usage_bytes) return false;
+        return std.mem.lessThan(u8, a.name, b.name);
     }
 };
 
-pub fn main(init: std.process.Init) anyerror!void {
-    io = init.io;
-    environ_map = init.environ_map;
-    rl.setConfigFlags(.{
-        .window_undecorated = true,
-        .window_unfocused = true,
-        .window_resizable = true,
-        .window_topmost = false,
-    });
-    rl.initWindow(screenWidth, screenHeight, "CHONK");
+const Page = enum { select, viewer };
+
+const Request = union(enum) {
+    none,
+    select,
+    scan: []const u8,
+    enter: u32,
+    crumb: u32,
+    up,
+};
+
+const App = struct {
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    page: Page,
+    request: Request,
+    scan_error: ?anyerror,
+    index: Index,
+    listing: fs_index.Listing,
+    listing_row: u32,
+    top_level_paths: fs_index.TopLevelPaths,
+    path_buffer: [path_bytes_max]u8,
+    nav: [nav_depth_max]u32,
+    nav_depth: u32,
+    entries: [entry_count_max]Entry,
+    entry_sizes: [entry_count_max]u64,
+    entry_names: [entry_count_max][]const u8,
+    entry_count: u32,
+    entries_total_bytes: u64,
+    entries_scanned_previous: u64,
+    scan_rate_per_s: f64,
+    stats_shown: bool,
+    entries_row: u32,
+    entries_final: bool,
+    rest_folders_name: [64]u8,
+    rest_files_name: [64]u8,
+};
+
+var app: App = undefined;
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = std.heap.page_allocator;
+    app.io = init.io;
+    app.environ_map = init.environ_map;
+    app.page = .select;
+    app.request = .select;
+    app.scan_error = null;
+    app.listing_row = Index.row_none;
+    app.nav_depth = 0;
+    app.entry_count = 0;
+    app.entries_row = Index.row_none;
+    app.entries_final = false;
+    app.entries_scanned_previous = 0;
+    app.scan_rate_per_s = 0;
+    app.stats_shown = init.environ_map.get("CHONK_STATS") != null;
+
+    rl.setConfigFlags(.{ .window_resizable = true, .msaa_4x_hint = true, .vsync_hint = true });
+    rl.initWindow(1100, 760, "chonk");
     defer rl.closeWindow();
-
     rl.setTargetFPS(60);
-    try text.init(alloc_state);
+    rl.setExitKey(.null);
 
-    const clay_min_mem_amount: u32 = clay.minMemorySize();
-    const clay_memory = try alloc_state.alloc(u8, clay_min_mem_amount);
-    const clay_arena: clay.Arena = clay.createArenaWithCapacityAndMemory(clay_memory);
-    _ = clay.initialize(clay_arena, .{ .h = screenHeight, .w = screenWidth }, .{});
-
-    clay.setMeasureTextFunction(void, {}, text.clay_measure_text);
-
-    const cpu_count: u32 = @intCast(try Thread.getCpuCount());
-    try index.init(alloc_state, .{
+    try text.init(gpa);
+    defer text.deinit(gpa);
+    try ui.init(gpa, .{
+        .box_count_max = 4096,
+        .text_bytes_max = 64 * 1024,
+        .measure_text = text.measure,
+    });
+    defer ui.deinit(gpa);
+    const cpu_count: u32 = @intCast(try std.Thread.getCpuCount());
+    try app.index.init(gpa, .{
         .row_count_max = 1 << 22,
         .name_bytes_max = 1 << 27,
         .hardlink_slot_count = 1 << 20,
         .worker_count = std.math.clamp(cpu_count, 16, 32),
     });
-    defer index.deinit(alloc_state);
-    try listing.init(alloc_state, .{ .entry_count_max = 1 << 16, .name_bytes_max = 1 << 22 });
-    defer listing.deinit(alloc_state);
+    defer app.index.deinit(gpa);
+    try app.listing.init(gpa, .{
+        .entry_count_max = listing_entry_count_max,
+        .name_bytes_max = 1 << 22,
+    });
+    defer app.listing.deinit(gpa);
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len > 1) page_next = Page.create_viewer(try alloc_state.dupeSentinel(u8, args[1], 0));
+    if (args.len > 1) app.request = .{ .scan = args[1] };
 
-    // Main loop
-    while (!rl.windowShouldClose()) { // Detect window close button or ESC key
-        // TODO: max water mark
-        defer _ = frame_arena.reset(.retain_capacity);
-        // ui.interaction.fill_events_from_raylib();
-        if (page_next) |pn| page_swap: {
-            defer page_next = null;
-            // Signal cancellation and wait for worker thread BEFORE swapping pages,
-            // while the pointers the thread holds are still valid
-            // Clean up current page BEFORE swapping, while we have mutable access
-            switch (page_current) {
-                .select => {},
-                .viewer => |*viewer_data| {
-                    index.scan_cancel();
-                    index.scan_wait();
-                    listing_row = fs_index.Index.row_none;
-                    viewer_data.nav_stack.deinit(alloc_state);
-                    viewer_data.nav_stack = .empty;
-                    alloc_state.free(viewer_data.path);
-                },
-            }
-            page_current = pn;
-            switch (pn) {
-                .select => {},
-                .viewer => {
-                    index.scan_start(pn.viewer.path) catch |err| {
-                        std.debug.print("ERROR: failed to scan {s}: {any}\n", .{ pn.viewer.path, err });
-                        alloc_state.free(pn.viewer.path);
-                        page_current = Page.create_select();
-                        break :page_swap;
-                    };
-                    page_current.viewer.nav_stack.append(alloc_state, 0) catch unreachable;
-                },
-            }
-        }
+    while (!rl.windowShouldClose()) frame();
+    if (app.page == .viewer) scan_stop();
+}
 
-        rl.beginDrawing();
-        defer rl.endDrawing();
+fn frame() void {
+    request_apply();
+    ui.input.events_poll();
+    const width: u16 = @intCast(std.math.clamp(rl.getScreenWidth(), 1, std.math.maxInt(u16)));
+    const height: u16 = @intCast(std.math.clamp(rl.getScreenHeight(), 1, std.math.maxInt(u16)));
+    _ = ui.begin_build(width, height, rl.getFrameTime());
+    switch (app.page) {
+        .select => select_build(),
+        .viewer => viewer_build(),
+    }
+    ui.end_build();
 
-        win_dims = .{
-            .w = @floatFromInt(rl.getRenderWidth()),
-            .h = @floatFromInt(rl.getRenderHeight()),
-        };
+    rl.beginDrawing();
+    defer rl.endDrawing();
+    rl.clearBackground(ui.treemap.rl_color(theme.background));
+    ui.draw(ui.root_box().?);
+}
 
-        // ui.interaction.fill_events_from_raylib();
-
-        clay.setLayoutDimensions(win_dims);
-        const pointer_pos = rl.getMousePosition();
-        clay.setPointerState(
-            .{
-                .x = pointer_pos.x,
-                .y = pointer_pos.y,
-            },
-            rl.isMouseButtonDown(.left),
-        );
-
-        const scroll_delta = rl.getMouseWheelMoveV();
-        clay.updateScrollContainers(true, .{
-            .x = scroll_delta.x * 4,
-            .y = scroll_delta.y * 4,
-        }, rl.getFrameTime());
-
-        rl.clearBackground(rl.Color.white);
-
-        clay.beginLayout();
-
-        switch (page_current) {
-            .select => |*select_data| {
-                try render_select(select_data);
-            },
-            .viewer => |*viewer_data| {
-                try render_viewer(viewer_data);
-            },
-        }
-
-        try ui.draw();
-
-        const show_dbg_info = true;
-        if (show_dbg_info) dbg: {
-            const frame_rate = rl.getFPS();
-            const frame_time = rl.getFrameTime();
-
-            const files_per_second, const files_total = switch (page_current) {
-                .viewer => |*viewer_data| fps: {
-                    const files_indexed = index.entries_scanned.load(.monotonic);
-                    const files_per_second = @as(f64, @floatFromInt(files_indexed -| viewer_data.dbg.files_indexed_prev)) / frame_time;
-                    viewer_data.dbg.files_indexed_prev = files_indexed;
-
-                    break :fps .{ files_per_second, files_indexed };
-                },
-                .select => .{ 0, 0 },
-            };
-
-            const debug_text_size = 32;
-
-            rgui.setStyle(.default, .text_size, debug_text_size);
-
-            const dbg_text = std.fmt.allocPrintSentinel(frame_arena_alloc, "FPS={: >4} | FT={: >4}ms | FILES={} | IDX={: >5}/s", .{
-                frame_rate,
-                round_to_decimal_places(frame_time / std.time.ms_per_s, 5),
-                files_total,
-                round_to_decimal_places(files_per_second, 5),
-            }, 0) catch {
-                break :dbg;
-            };
-            rl.drawText(dbg_text, 0, rl.getRenderHeight() - debug_text_size - 5, debug_text_size, rl.Color.black);
-        }
+fn request_apply() void {
+    const request = app.request;
+    app.request = .none;
+    switch (request) {
+        .none => {},
+        .select => page_select_enter(),
+        .scan => |path| scan_begin(path),
+        .enter => |row| {
+            assert(app.page == .viewer);
+            if (app.nav_depth == nav_depth_max) return;
+            app.nav[app.nav_depth] = row;
+            app.nav_depth += 1;
+        },
+        .crumb => |depth| {
+            assert(app.page == .viewer);
+            assert(depth < app.nav_depth);
+            app.nav_depth = depth + 1;
+        },
+        .up => {
+            assert(app.page == .viewer);
+            if (app.nav_depth > 1) app.nav_depth -= 1 else page_select_enter();
+        },
     }
 }
 
-fn render_select(select_data: *Page.SelectData) !void {
-    // FIXME: cache
-    // FIXME: ensure no unessecary dupeZ in lib.get_top_level_paths
-    select_data.paths = fs_index.get_top_level_paths(frame_arena_alloc, frame_arena_alloc, io, environ_map) catch |err| err: {
-        std.debug.print("ERROR: Failed to retrieve file paths: {any}\n", .{err});
-        break :err &.{};
+fn scan_stop() void {
+    assert(app.page == .viewer);
+    app.index.scan_cancel();
+    app.index.scan_wait();
+    app.listing_row = Index.row_none;
+    app.entries_row = Index.row_none;
+}
+
+fn page_select_enter() void {
+    if (app.page == .viewer) scan_stop();
+    app.page = .select;
+    app.top_level_paths.read(app.io, app.environ_map);
+}
+
+fn scan_begin(path: []const u8) void {
+    if (app.page == .viewer) scan_stop();
+    if (path.len == 0 or path.len >= path_bytes_max) {
+        app.scan_error = error.NameTooLong;
+        page_select_enter();
+        return;
+    }
+    @memcpy(app.path_buffer[0..path.len], path);
+    app.index.scan_start(app.path_buffer[0..path.len]) catch |err| {
+        app.scan_error = err;
+        page_select_enter();
+        return;
     };
-    clay.UI()(.{
-        .id = .ID("Page_Select"),
-        .layout = .{
-            .direction = .top_to_bottom,
-            .sizing = .{ .h = .grow, .w = .grow },
-            .child_alignment = .{ .x = .center, .y = .top },
-            .child_gap = 32,
-        },
-    })({
-        clay.UI()(.{
-            .id = .ID("Select_Title"),
-            .layout = .{
-                .padding = .all(16),
-                .sizing = .{ .w = .fit, .h = .fit },
-            },
-        })({
-            clay.text("Select Path or Drive to View", .{
-                .font_size = 48,
-                .letter_spacing = 4,
-            });
-        });
-        clay.UI()(.{
-            .id = clay.ElementId.ID("Select_Paths"),
-            .layout = .{
-                .direction = .top_to_bottom,
-                .child_alignment = .{ .x = .left, .y = .top },
-                .sizing = .{
-                    .w = .percent(0.6),
-                    .h = .fit,
-                },
-                .padding = clay.Padding.all(8),
-                .child_gap = 16,
-            },
-        })({
-            for (select_data.paths.?, 0..) |path, path_index| {
-                render_select_entry(path, path_index);
-            }
-        });
-    });
+    app.scan_error = null;
+    app.page = .viewer;
+    app.nav[0] = 0;
+    app.nav_depth = 1;
+    app.entries_scanned_previous = 0;
+    app.scan_rate_per_s = 0;
 }
 
-fn render_select_entry(path: fs_index.TopLevelPath, path_index: usize) void {
-    const top_level_path_id = clay.ElementId.IDI("TopLevelPath", @intCast(path_index));
-    clay.UI()(.{
-        .id = top_level_path_id,
-        .layout = .{
-            .direction = .left_to_right,
-            .padding = clay.Padding.all(16),
-            .sizing = .{
-                .w = .grow,
-                .h = .grow,
-            },
-        },
-        .border = clay_border_all(
-            ui.rl_color_to_arr(rl.Color.light_gray.brightness(0.25)),
-            3,
-            3.0,
-        ),
-        .background_color = if (is_hovered(top_level_path_id)) ui.rl_color_to_arr(rl.Color.gray.brightness(0.8)) else .{ 0, 0, 0, 0 },
-    })({
-        if (is_clicked(top_level_path_id)) {
-            std.debug.print("Clicked: {s}\n", .{path.path});
-            page_next = Page.create_viewer(alloc_state.dupeSentinel(u8, path.path, 0) catch unreachable);
-        }
-        clay.UI()(.{
-            .layout = .{
-                .direction = .top_to_bottom,
-                .child_gap = 8,
-                .child_alignment = .{
-                    .x = .left,
-                    .y = .center,
-                },
-            },
-        })({
-            clay.text(path.path, .{
-                .color = ui.rl_color_to_arr(rl.Color.black),
-                .letter_spacing = 2,
-                .font_size = 32,
-            });
-            if (path.device) |device| {
-                clay.text(device, .{
-                    .color = ui.rl_color_to_arr(rl.Color.black.brightness(0.5)),
-                    .letter_spacing = 2,
-                    .font_size = 24,
-                });
-            }
-        });
-    });
-}
+fn select_build() void {
+    ui.set_next_size(.fill, .fill);
+    ui.set_next(.child_align_x, .center);
+    ui.set_next(.child_gap_px, 8);
+    ui.set_next_padding(theme.gap_px, 64);
+    const page = ui.push_parent_box("select", .{ .view_scroll = true, .clip = true });
+    defer ui.pop_parent();
+    _ = ui.box_signal(page);
 
-fn render_viewer(viewer_data: *Page.ViewerData) !void {
-    if (row_next) |row| {
-        viewer_data.row_cur = row;
-        row_next = null;
+    ui.set_next(.font_size_px, theme.font_title_px);
+    _ = ui.label("chonk");
+    ui.set_next(.fg_color, theme.muted);
+    _ = ui.label("Choose a folder or drive to scan");
+    if (app.scan_error) |err| {
+        ui.set_next(.fg_color, theme.danger);
+        _ = ui.label(ui.print("Could not scan: {t}", .{err}));
     }
-    const dir_entries = try viewer_dir_entries(viewer_data.row_cur);
+    ui.spacer(.pixels(16, 1));
 
-    const page_select_id = clay.ElementId.ID("Page_Select");
-    clay.UI()(.{
-        .id = page_select_id,
-        .layout = .{
-            .direction = .top_to_bottom,
-            .sizing = .{ .h = .grow, .w = .grow },
-            .child_alignment = .{ .x = .center, .y = .top },
-            .child_gap = 32,
-            .padding = clay.Padding.all(16),
-        },
-    })({
-        render_top_bar(viewer_data);
-        render_dir_entries(viewer_data, dir_entries);
-    });
+    ui.set_next_size(.fraction(0.5, 1), .fit);
+    ui.set_next(.min_width, 420);
+    ui.set_next(.child_gap_px, 8);
+    _ = ui.push_parent_box("paths", .{});
+    defer ui.pop_parent();
+    for (app.top_level_paths.slice(), 0..) |path, path_index| {
+        if (select_path_build(path, @intCast(path_index))) app.request = .{ .scan = path.path };
+    }
 }
 
-fn viewer_dir_entries(row: u32) ![]DirEntry {
-    if (listing_row != row) {
-        if (index.row_path(row, .absolute, &listing_path_buffer)) |path| {
-            listing.read(path.ptr);
+fn select_path_build(path: fs_index.TopLevelPath, path_index: u32) bool {
+    ui.set_next_size(.fraction(1, 1), .fit);
+    ui.set_next_padding(theme.gap_px, 12);
+    ui.set_next(.child_gap_px, 2);
+    ui.set_next(.bg_color, theme.surface);
+    ui.set_next(.hot_bg_color, theme.hover);
+    ui.set_next(.border_color, theme.border);
+    ui.set_next(.border_width_px, 1);
+    ui.set_next(.corner_radius_px, theme.radius_px);
+    const flags = ui.BoxFlags.merge(ui.BoxFlags.border_all, .{
+        .clickable = true,
+        .draw_background = true,
+        .draw_hot_effects = true,
+    });
+    const card = ui.push_parent_box(ui.print("##path{d}", .{path_index}), flags);
+    defer ui.pop_parent();
+    _ = ui.label(path.path);
+    if (path.device.len > 0) {
+        ui.set_next(.font_size_px, theme.font_small_px);
+        ui.set_next(.fg_color, theme.muted);
+        _ = ui.label(path.device);
+    }
+    return ui.box_signal(card).clicked();
+}
+
+fn viewer_build() void {
+    assert(app.nav_depth >= 1);
+    const row = app.nav[app.nav_depth - 1];
+    entries_collect(row);
+    for (ui.interaction.events()) |*event| {
+        if (event.consumed or event.kind != .key_press or event.key != .backspace) continue;
+        event.consumed = true;
+        app.request = .up;
+    }
+
+    ui.set_next_size(.fill, .fill);
+    _ = ui.push_parent_box("viewer", .{});
+    defer ui.pop_parent();
+    header_build(row);
+
+    const root = ui.root_box().?;
+    const wide = root.rect.w >= root.rect.h;
+    ui.set_next_size(.fill, .fill);
+    ui.set_next(.child_layout_axis, if (wide) .x else .y);
+    ui.set_next_padding(theme.gap_px, theme.gap_px);
+    ui.set_next(.child_gap_px, theme.gap_px);
+    _ = ui.push_parent_box("body", .{});
+    defer ui.pop_parent();
+    const panel_size: [2]ui.Size = if (wide) .{
+        .fraction(0.5, 0),
+        .fill,
+    } else .{ .fill, .fraction(0.5, 0) };
+    list_build(row, panel_size);
+    treemap_build(panel_size);
+}
+
+fn panel_style_next(size: [2]ui.Size) void {
+    ui.set_next_size(size[0], size[1]);
+    ui.set_next(.bg_color, theme.surface);
+    ui.set_next(.border_color, theme.border);
+    ui.set_next(.border_width_px, 1);
+    ui.set_next(.corner_radius_px, theme.radius_px);
+}
+
+const panel_flags = ui.BoxFlags.merge(ui.BoxFlags.border_all, .{
+    .draw_background = true,
+    .clip = true,
+});
+
+fn header_build(row: u32) void {
+    ui.set_next_size(.fill, .pixels(theme.header_height_px, 1));
+    ui.set_next(.child_layout_axis, .x);
+    ui.set_next(.child_align_y, .center);
+    ui.set_next_padding(12, 0);
+    ui.set_next(.child_gap_px, 2);
+    ui.set_next(.bg_color, theme.surface);
+    ui.set_next(.border_color, theme.border);
+    ui.set_next(.border_width_px, 1);
+    _ = ui.push_parent_box("header", .{
+        .draw_background = true,
+        .draw_border = true,
+        .draw_side_bottom = true,
+        .clip = true,
+    });
+    defer ui.pop_parent();
+
+    ui.set_next(.font_size_px, 22);
+    ui.set_next(.text_align, .center);
+    if (button_build("‹##back", .pixels(32, 1))) app.request = .up;
+    ui.spacer(.pixels(8, 1));
+    ui.set_next_size(.fill, .fraction(1, 1));
+    ui.set_next(.child_layout_axis, .x);
+    ui.set_next(.child_align_y, .center);
+    ui.set_next(.child_gap_px, 2);
+    _ = ui.push_parent_box("crumbs", .{ .clip = true, .allow_overflow_x = true });
+    breadcrumbs_build();
+    ui.pop_parent();
+    ui.spacer(.pixels(12, 1));
+    ui.set_next(.fg_color, theme.muted);
+    ui.set_next(.font_size_px, theme.font_small_px);
+    _ = ui.label(status_text(row));
+}
+
+fn button_build(string: []const u8, width: ui.Size) bool {
+    ui.set_next_size(width, .pixels(32, 1));
+    ui.set_next_padding(8, 0);
+    ui.set_next(.hot_bg_color, theme.hover);
+    ui.set_next(.corner_radius_px, 6);
+    const button = ui.build_box(string, .{
+        .clickable = true,
+        .draw_text = true,
+        .draw_background = true,
+        .draw_hot_effects = true,
+    });
+    return ui.box_signal(button).clicked();
+}
+
+fn breadcrumbs_build() void {
+    assert(app.nav_depth >= 1);
+    var depth: u32 = 0;
+    while (depth < app.nav_depth) : (depth += 1) {
+        const crumb_row = app.nav[depth];
+        const is_current = depth + 1 == app.nav_depth;
+        if (depth > 0) {
+            ui.set_next(.fg_color, theme.muted);
+            _ = ui.label("/");
+        }
+        ui.set_next(.fg_color, if (is_current) theme.foreground else theme.muted);
+        ui.set_next_size(.text(1), .pixels(32, 1));
+        ui.set_next_padding(6, 0);
+        ui.set_next(.hot_bg_color, if (is_current) Color.transparent else theme.hover);
+        ui.set_next(.corner_radius_px, 6);
+        const crumb = ui.build_box_display(
+            ui.print("crumb{d}", .{depth}),
+            app.index.row_name(crumb_row),
+            .{
+                .clickable = !is_current,
+                .draw_text = true,
+                .draw_background = true,
+                .draw_hot_effects = true,
+            },
+        );
+        if (!is_current and ui.box_signal(crumb).clicked()) app.request = .{ .crumb = depth };
+    }
+}
+
+fn status_text(row: u32) []const u8 {
+    const scanned = app.index.entries_scanned.load(.monotonic);
+    const dt = rl.getFrameTime();
+    if (dt > 0) {
+        const rate = @as(f64, @floatFromInt(scanned -| app.entries_scanned_previous)) / dt;
+        app.scan_rate_per_s = app.scan_rate_per_s * 0.9 + rate * 0.1;
+    }
+    app.entries_scanned_previous = scanned;
+    const size = size_text(app.index.size_blocks[row] * fs_index.stat_block_bytes);
+    const stats_suffix = if (app.stats_shown) ui.print(" · {d} fps", .{rl.getFPS()}) else "";
+    if (app.index.row_state(0) != .complete) {
+        return ui.print("Scanning · {s} items · {s}/s{s}", .{
+            count_text(scanned), count_text(@intFromFloat(app.scan_rate_per_s)), stats_suffix,
+        });
+    }
+    return ui.print("{s} · {s} items{s}", .{ size, count_text(scanned), stats_suffix });
+}
+
+fn list_build(row: u32, size: [2]ui.Size) void {
+    panel_style_next(size);
+    const list_flags = ui.BoxFlags.merge(panel_flags, .{ .view_scroll = true });
+    const list = ui.push_parent_box(ui.print("##list{d}", .{row}), list_flags);
+    defer ui.pop_parent();
+    _ = ui.box_signal(list);
+
+    if (app.listing.status == .open_failed or app.listing.status == .read_failed) {
+        ui.set_next(.fg_color, theme.danger);
+        ui.set_next_padding(14, 12);
+        _ = ui.label("Some of this folder could not be read");
+    }
+    const row_height: f32 = theme.row_height_px;
+    const first_visible: u32 = @intFromFloat(@max(list.view_offset[1], 0) / row_height);
+    const visible_count: u32 = @intFromFloat(
+        @ceil(@as(f32, @floatFromInt(@max(list.rect.h, 0))) / row_height),
+    );
+    const start = @min(first_visible -| list_overscan_rows, app.entry_count);
+    const end = @min(first_visible + visible_count + list_overscan_rows, app.entry_count);
+    assert(start <= end);
+
+    if (start > 0) ui.spacer(.pixels(@as(f32, @floatFromInt(start)) * row_height, 1));
+    for (app.entries[start..end], start..) |entry, entry_index| {
+        if (entry_row_build(entry, entry_index + 1 == app.entry_count)) app.request = .{
+            .enter = entry.row,
+        };
+    }
+    if (end < app.entry_count) ui.spacer(
+        .pixels(@as(f32, @floatFromInt(app.entry_count - end)) * row_height, 1),
+    );
+}
+
+fn entry_row_build(entry: Entry, is_last: bool) bool {
+    const is_directory = entry.kind == .directory;
+    ui.set_next_size(.fraction(1, 1), .pixels(theme.row_height_px, 1));
+    ui.set_next(.child_layout_axis, .x);
+    ui.set_next(.child_align_y, .center);
+    ui.set_next_padding(14, 0);
+    ui.set_next(.child_gap_px, 12);
+    ui.set_next(.hot_bg_color, theme.hover);
+    ui.set_next(.border_color, theme.border);
+    ui.set_next(.border_width_px, 1);
+    const key = if (entry.kind == .rest) "##rest" else ui.print("##{s}", .{entry.name});
+    const row_box = ui.push_parent_box(key, .{
+        .clickable = is_directory,
+        .draw_background = is_directory,
+        .draw_hot_effects = is_directory,
+        .draw_border = !is_last,
+        .draw_side_bottom = !is_last,
+    });
+    defer ui.pop_parent();
+
+    ui.set_next(.fg_color, if (entry.kind == .rest) theme.muted else theme.foreground);
+    ui.set_next_size(.fill, .fraction(1, 1));
+    _ = ui.label(entry.name);
+    ui.set_next(.fg_color, theme.muted);
+    ui.set_next(.font_size_px, theme.font_small_px);
+    ui.set_next(.text_align, .end);
+    ui.set_next_size(.pixels(44, 1), .fraction(1, 1));
+    _ = ui.label(share_text(entry.disk_usage_bytes));
+    ui.set_next(.text_align, .end);
+    ui.set_next_size(.pixels(76, 1), .fraction(1, 1));
+    _ = ui.label(size_text(entry.disk_usage_bytes));
+    ui.set_next(.fg_color, if (is_directory) theme.accent else Color.transparent);
+    ui.set_next_size(.pixels(10, 1), .fraction(1, 1));
+    _ = ui.label("›");
+    return ui.box_signal(row_box).clicked();
+}
+
+fn treemap_build(size: [2]ui.Size) void {
+    panel_style_next(size);
+    ui.set_next_padding(6, 6);
+    _ = ui.push_parent_box("treemap-panel", panel_flags);
+    defer ui.pop_parent();
+    ui.set_next_size(.fill, .fill);
+    const map = ui.build_box("treemap", .{ .draw_treemap = true });
+    map.treemap_sizes = app.entry_sizes[0..app.entry_count];
+    map.treemap_names = app.entry_names[0..app.entry_count];
+}
+
+fn entries_collect(row: u32) void {
+    const scan_complete = app.index.row_state(0) == .complete;
+    if (app.entries_row == row and app.entries_final and app.listing_row == row) return;
+    app.entries_row = row;
+    app.entries_final = scan_complete;
+    if (app.listing_row != row) {
+        var path_buffer: [path_bytes_max]u8 = undefined;
+        if (app.index.row_path(row, .absolute, &path_buffer)) |path| {
+            app.listing.read(path.ptr);
         } else {
-            listing.status = .open_failed;
-            listing.entry_count = 0;
-            listing.rest = .{};
+            app.listing.status = .open_failed;
+            app.listing.entry_count = 0;
+            app.listing.rest = .{};
         }
-        listing_row = row;
+        app.listing_row = row;
     }
+    app.entry_count = 0;
+    entries_collect_directories(row);
+    entries_collect_files();
+    const entries = app.entries[0..app.entry_count];
+    std.sort.pdq(Entry, entries, {}, Entry.greater);
+    app.entries_total_bytes = 0;
+    const sizes = app.entry_sizes[0..app.entry_count];
+    const names = app.entry_names[0..app.entry_count];
+    for (entries, sizes, names) |entry, *size, *name| {
+        size.* = entry.disk_usage_bytes;
+        name.* = entry.name;
+        app.entries_total_bytes += entry.disk_usage_bytes;
+    }
+}
 
-    const child_head = index.row_first_child(row);
-    var child_count: usize = 0;
-    var child = child_head;
-    while (child != fs_index.Index.row_none) : (child = index.next_sibling[child]) child_count += 1;
+fn entry_add(entry: Entry) void {
+    assert(app.entry_count < entry_count_max);
+    app.entries[app.entry_count] = entry;
+    app.entry_count += 1;
+}
 
-    const rest_count: usize = if (listing.rest.count > 0) 1 else 0;
-    const dir_entries = try frame_arena_alloc.alloc(DirEntry, child_count + listing.entry_count + rest_count);
-    var dir_entry_count: usize = 0;
-    child = child_head;
-    while (child != fs_index.Index.row_none) : (child = index.next_sibling[child]) {
-        dir_entries[dir_entry_count] = .{
-            .name = index.row_name(child),
-            .disk_usage_bytes = @atomicLoad(u64, &index.size_blocks[child], .monotonic) * fs_index.stat_block_bytes,
+fn entries_collect_directories(row: u32) void {
+    var rest_count: u64 = 0;
+    var rest_bytes: u64 = 0;
+    var directory_count: u32 = 0;
+    var child = app.index.row_first_child(row);
+    while (child != Index.row_none) : (child = app.index.next_sibling[child]) {
+        const bytes = @atomicLoad(
+            u64,
+            &app.index.size_blocks[child],
+            .monotonic,
+        ) * fs_index.stat_block_bytes;
+        if (directory_count == directory_entry_count_max) {
+            rest_count += 1;
+            rest_bytes += bytes;
+            continue;
+        }
+        entry_add(.{
+            .name = app.index.row_name(child),
+            .disk_usage_bytes = bytes,
             .row = child,
-        };
-        dir_entry_count += 1;
-    }
-    for (listing.entries[0..listing.entry_count]) |*entry| {
-        dir_entries[dir_entry_count] = .{
-            .name = listing.entry_name(entry),
-            .disk_usage_bytes = entry.size_blocks * fs_index.stat_block_bytes,
-            .row = fs_index.Index.row_none,
-        };
-        dir_entry_count += 1;
+            .kind = .directory,
+        });
+        directory_count += 1;
     }
     if (rest_count > 0) {
-        dir_entries[dir_entry_count] = .{
-            .name = try std.fmt.allocPrint(frame_arena_alloc, "{d} more files", .{listing.rest.count}),
-            .disk_usage_bytes = listing.rest.size_blocks * fs_index.stat_block_bytes,
-            .row = fs_index.Index.row_none,
-        };
-        dir_entry_count += 1;
-    }
-    std.debug.assert(dir_entry_count == dir_entries.len);
-    std.sort.pdq(DirEntry, dir_entries, {}, DirEntry.gt_than);
-    return dir_entries;
-}
-
-fn render_dir_entries(viewer_data: *Page.ViewerData, dir_entries: []DirEntry) void {
-    const orientation: clay.LayoutDirection = if (win_dims.w > win_dims.h) .left_to_right else .top_to_bottom;
-    const dir_entry_row_height: f32 = 56;
-    const dir_entry_overscan_rows: usize = 4;
-
-    clay.UI()(.{
-        .layout = .{
-            .direction = orientation,
-            .child_gap = 48,
-            .child_alignment = .{
-                .x = .center,
-                .y = .center,
-            },
-            .sizing = .{ .w = .grow, .h = .grow },
-            .padding = clay.Padding.all(32),
-        },
-    })({
-        const scroll_container_id: clay.ElementId = .ID("Viewer_Dir_Entries_Scroll");
-        var scroll_data = clay.getScrollContainerData(scroll_container_id);
-        if (!scroll_data.found) {
-            var zero = clay.Vector2{ .x = 0, .y = 0 };
-            scroll_data.scroll_position = &zero;
-        }
-
-        const child_sizing = switch (orientation) {
-            .top_to_bottom => clay.Sizing{ .w = .grow, .h = .percent(0.5) },
-            .left_to_right => clay.Sizing{ .w = .percent(0.5), .h = .grow },
-        };
-
-        const list_height = if (scroll_data.found) scroll_data.content_dimensions.h else switch (orientation) {
-            .top_to_bottom => (win_dims.h - 64.0 - 48.0) * 0.5,
-            .left_to_right => win_dims.h - 64.0,
-        };
-        const viewport_height = if (scroll_data.found) scroll_data.scroll_container_dimensions.h else @max(0.0, list_height - 32.0);
-        const scroll_offset_y = @max(0.0, -scroll_data.scroll_position.y);
-
-        const total_rows = dir_entries.len;
-        const visible_rows = if (viewport_height > 0) @as(usize, @intFromFloat(@ceil(viewport_height / dir_entry_row_height))) else total_rows;
-        const first_visible_row: usize = @intFromFloat(@floor(scroll_offset_y / dir_entry_row_height));
-        const start_index = first_visible_row -| dir_entry_overscan_rows;
-        const end_index = @min(total_rows, first_visible_row + visible_rows + dir_entry_overscan_rows);
-
-        const top_spacer_height = @as(f32, @floatFromInt(start_index)) * dir_entry_row_height;
-        const bottom_spacer_height = @as(f32, @floatFromInt(total_rows - end_index)) * dir_entry_row_height;
-
-        clay.UI()(.{
-            .id = scroll_container_id,
-            .layout = .{
-                .sizing = child_sizing,
-                .direction = .top_to_bottom,
-                .padding = clay.Padding.axes(16, 8),
-            },
-            .border = border: {
-                const color = ui.rl_color_to_arr(rl.Color.gray.brightness(0.8));
-                var config = clay_border_all(color, 4, 8);
-                config.width.between_children = 3;
-                break :border config;
-            },
-            .clip = .{
-                .vertical = true,
-                .child_offset = scroll_data.scroll_position.*,
-            },
-        })({
-            if (top_spacer_height > 0) {
-                clay.UI()(.{ .layout = .{ .sizing = .{ .h = .fixed(top_spacer_height), .w = .grow } } })({});
-            }
-
-            for (dir_entries[start_index..end_index], start_index..) |entry, entry_index| {
-                render_dir_entry(viewer_data, entry, entry_index);
-            }
-
-            if (bottom_spacer_height > 0) {
-                clay.UI()(.{ .layout = .{ .sizing = .{ .h = .fixed(bottom_spacer_height), .w = .grow } } })({});
-            }
-        });
-
-        const dir_entries_data = frame_arena_alloc.create(ui.ClayCustom) catch {
-            std.debug.print("ERROR: failed to allocate ClayCustom in frame arena\n", .{});
-            return;
-        };
-        dir_entries_data.* = .{ .squarified_treemap = .{
-            .dir_entries = dir_entries,
-        } };
-        clay.UI()(.{
-            .layout = .{
-                .sizing = child_sizing,
-            },
-            .background_color = ui.rl_color_to_arr(rl.Color.gray.brightness(0.5)),
-            .custom = .{
-                .custom_data = @ptrCast(@constCast(dir_entries_data)),
-            },
-        })({});
-    });
-}
-
-fn render_dir_entry(viewer_data: *Page.ViewerData, entry: DirEntry, entry_index: usize) void {
-    clay.UI()(.{
-        .id = clay.ElementId.IDI("DirEntry", @intCast(entry_index)),
-        .layout = .{
-            .padding = clay.Padding.all(8),
-            .direction = .left_to_right,
-            .child_alignment = .{ .y = .center },
-            .sizing = .{ .w = .grow, .h = .fixed(56) },
-        },
-    })({
-        clay.text(entry.name, .{
-            .font_size = 24,
-            .letter_spacing = 4,
-        });
-
-        clay.UI()(.{
-            .layout = .{
-                .sizing = .{ .w = .grow },
-            },
-        })({});
-
-        const size_str = fmt_file_size(frame_arena_alloc, entry.disk_usage_bytes);
-        clay.text(size_str, .{ .letter_spacing = 4, .wrap_mode = .none });
-        clay.UI()(.{ .layout = .{ .sizing = .{ .w = .fixed(20) } } })({});
-
-        const nav_button_id = clay.ElementId.IDI("Dir_Entry_Nav_Button", @intCast(entry_index));
-        const is_directory = entry.row != fs_index.Index.row_none;
-
-        clay.UI()(.{
-            .id = nav_button_id,
-            .layout = .{
-                .sizing = .{ .w = .percent(0.10), .h = .grow },
-                .child_alignment = .{ .x = .center },
-                .padding = clay.Padding.axes(4, 8),
-            },
-            .background_color = if (is_directory) ui.rl_color_to_arr(rl.Color.sky_blue) else .{ 0, 0, 0, 0 },
-            .corner_radius = clay.CornerRadius.all(4),
-        })({
-            if (is_directory) {
-                if (is_clicked(nav_button_id)) {
-                    row_next = entry.row;
-                    viewer_data.nav_stack.append(alloc_state, entry.row) catch |err| {
-                        std.debug.print("ERROR: failed to append nav stack entry: {any}\n", .{err});
-                    };
-                }
-                clay.text("->", .{ .letter_spacing = 4 });
-            }
-        });
-    });
-}
-
-fn render_top_bar(viewer_data: *Page.ViewerData) void {
-    clay.UI()(.{
-        .layout = .{
-            .direction = .left_to_right,
-            .child_alignment = .{ .x = .left, .y = .center },
-            .child_gap = 8,
-            .sizing = .{ .w = .grow },
-            .padding = clay.Padding.axes(0, 56),
-        },
-    })({
-        const back_button_id = clay.ElementId.ID("Viewer_Back_Btn");
-        clay.UI()(.{
-            .id = back_button_id,
-            .layout = .{
-                .sizing = .{ .w = .fixed(36), .h = .fixed(36) },
-                .padding = clay.Padding.all(4),
-                .child_alignment = .{
-                    .x = .center,
-                    .y = .center,
-                },
-            },
-            .background_color = ui.rl_color_to_arr(rl.Color.gray.brightness(if (is_hovered(back_button_id)) 0.9 else 0.8)),
-            .corner_radius = clay.CornerRadius.all(1.0),
-        })({
-            if (is_hovered(back_button_id) and rl.isMouseButtonPressed(.left)) {
-                page_next = Page.create_select();
-            }
-            clay.text("<", .{
-                .font_size = 32,
-            });
-        });
-        render_breadcrumbs(viewer_data);
-    });
-}
-
-fn render_breadcrumbs(viewer_data: *Page.ViewerData) void {
-    for (viewer_data.nav_stack.items, 0..) |crumb_row, crumb_render_idx| {
-        const crumb_is_current = crumb_row == viewer_data.row_cur;
-        const crumb_button_id = clay.ElementId.IDI("Breadcrumb_Item", @intCast(crumb_render_idx));
-
-        clay.UI()(.{
-            .id = crumb_button_id,
-            .layout = .{
-                .child_gap = 8,
-                .padding = clay.Padding.axes(4, 6),
-            },
-            .background_color = if (is_hovered(crumb_button_id) and !crumb_is_current) ui.rl_color_to_arr(rl.Color.gray.brightness(0.92)) else .{ 0, 0, 0, 0 },
-            .corner_radius = clay.CornerRadius.all(3),
-        })({
-            if (is_hovered(crumb_button_id) and rl.isMouseButtonPressed(.left) and !crumb_is_current) {
-                viewer_data.row_cur = crumb_row;
-                while (viewer_data.nav_stack.items.len > 0 and viewer_data.nav_stack.items[viewer_data.nav_stack.items.len - 1] != crumb_row) {
-                    _ = viewer_data.nav_stack.pop();
-                }
-            }
-            const crumb_name = index.row_name(crumb_row);
-
-            clay.text(crumb_name, .{
-                .letter_spacing = 2,
-                .font_size = 26,
-                .color = ui.rl_color_to_arr(rl.Color.black.brightness(if (crumb_is_current) 0.4 else 0.2)),
-            });
-            if (!std.mem.endsWith(u8, crumb_name, "/")) {
-                clay.text("/", .{
-                    .letter_spacing = 2,
-                    .font_size = 26,
-                    .color = ui.rl_color_to_arr(rl.Color.black.brightness(if (crumb_is_current) 0.4 else 0.2)),
-                });
-            }
+        const name = std.fmt.bufPrint(&app.rest_folders_name, "{d} more folders", .{
+            rest_count,
+        }) catch "more folders";
+        entry_add(.{
+            .name = name,
+            .disk_usage_bytes = rest_bytes,
+            .row = Index.row_none,
+            .kind = .rest,
         });
     }
 }
 
-fn is_clicked(id: clay.ElementId) bool {
-    return is_hovered(id) and rl.isMouseButtonPressed(.left);
-}
-
-fn is_hovered(id: clay.ElementId) bool {
-    return clay.pointerOver(id);
-}
-
-pub const DirEntry = struct {
-    name: []const u8,
-    disk_usage_bytes: u64,
-    row: u32,
-
-    pub fn gt_than(_: void, lhs: DirEntry, rhs: DirEntry) bool {
-        return lhs.disk_usage_bytes > rhs.disk_usage_bytes or
-            (lhs.disk_usage_bytes == rhs.disk_usage_bytes and std.mem.lessThan(u8, lhs.name, rhs.name));
+fn entries_collect_files() void {
+    const listing = &app.listing;
+    for (listing.entries[0..listing.entry_count]) |*file| {
+        const bytes = file.size_blocks * fs_index.stat_block_bytes;
+        entry_add(.{
+            .name = listing.entry_name(file),
+            .disk_usage_bytes = bytes,
+            .row = Index.row_none,
+            .kind = .file,
+        });
     }
-};
+    if (listing.rest.count > 0) {
+        const name = std.fmt.bufPrint(&app.rest_files_name, "{d} more files", .{
+            listing.rest.count,
+        }) catch "more files";
+        const bytes = listing.rest.size_blocks * fs_index.stat_block_bytes;
+        entry_add(.{
+            .name = name,
+            .disk_usage_bytes = bytes,
+            .row = Index.row_none,
+            .kind = .rest,
+        });
+    }
+}
 
-// https://cgl.ethz.ch/teaching/scivis_common/Literature/squarifiedTreeMaps.pdf
-// https://github.com/nicopolyptic/treemap/blob/master/src/main/ts/squarifier.ts
+fn share_text(bytes: u64) []const u8 {
+    if (app.entries_total_bytes == 0) return "";
+    if (bytes == 0) return "0%";
+    const share = @as(f64, @floatFromInt(bytes)) * 100 / @as(
+        f64,
+        @floatFromInt(app.entries_total_bytes),
+    );
+    if (share < 0.1) return "<0.1%";
+    return ui.print("{d:.1}%", .{share});
+}
 
-fn fmt_file_size(alloc: Allocator, bytes: u64) [:0]const u8 {
-    const units = [_][]const u8{ "B", "KB", "MB", "GB", "TB", "PB" };
+fn size_text(bytes: u64) []const u8 {
+    const units = [_][]const u8{ "B", "KB", "MB", "GB", "TB", "PB", "EB" };
     var size: f64 = @floatFromInt(bytes);
-    var unit_idx: usize = 0;
-
-    while (size >= 1000.0 and unit_idx < units.len - 1) {
-        size /= 1000.0;
-        unit_idx += 1;
-    }
-
-    if (unit_idx == 0) {
-        return std.fmt.allocPrintSentinel(alloc, "{d} {s}", .{ bytes, units[0] }, 0) catch "";
-    } else {
-        return std.fmt.allocPrintSentinel(alloc, "{d:.1} {s}", .{ size, units[unit_idx] }, 0) catch "";
-    }
+    var unit_index: u32 = 0;
+    while (size >= 1000 and unit_index + 1 < units.len) : (unit_index += 1) size /= 1000;
+    if (unit_index == 0) return ui.print("{d} B", .{bytes});
+    return ui.print("{d:.1} {s}", .{ size, units[unit_index] });
 }
 
-fn round_to_decimal_places(value: f64, decimal_places: usize) f64 {
-    const factor = std.math.pow(f64, 10.0, @floatFromInt(decimal_places));
-    return std.math.round(value * factor) / factor;
+fn count_text(count: u64) []const u8 {
+    const value: f64 = @floatFromInt(count);
+    if (count >= 1_000_000) return ui.print("{d:.1}M", .{value / 1_000_000});
+    if (count >= 10_000) return ui.print("{d:.0}k", .{value / 1_000});
+    return ui.print("{d}", .{count});
 }
 
-fn pad(original: rl.Rectangle, padding: rl.Vector2) rl.Rectangle {
-    var rect = original;
-    rect.x += padding.x;
-    rect.width -= padding.x * 2;
-    rect.y += padding.y;
-    rect.height -= padding.y * 2;
-    return rect;
-}
-
-fn divide_in_2_with_padding(rect: rl.Rectangle, padding: f32) struct { rl.Rectangle, rl.Rectangle } {
-    const vertical = rect.height > rect.width;
-    var left = rect;
-    var right = rect;
-    if (vertical) {
-        left.height /= 2;
-        right.y += left.height;
-        right.height = left.height;
-        left.height -= padding;
-        right.y += padding;
-        right.height -= padding;
-    } else {
-        left.width /= 2;
-        right.x += left.width;
-        right.width = left.width;
-        left.width -= padding;
-        right.x += padding;
-        right.width -= padding;
-    }
-    return .{ left, right };
-}
-
-fn clay_border_all(color: clay.Color, width: u16, _: f32) clay.BorderElementConfig {
-    return clay.BorderElementConfig{
-        .color = color,
-        .width = clay.BorderWidth.outside(width),
-    };
+test "size and count text use short units" {
+    try ui.test_init();
+    defer ui.test_deinit();
+    _ = ui.begin_build(100, 100, 1.0 / 60.0);
+    try std.testing.expectEqualStrings("999 B", size_text(999));
+    try std.testing.expectEqualStrings("14.0 GB", size_text(14_001_224_483));
+    try std.testing.expectEqualStrings("282k", count_text(282_190));
+    try std.testing.expectEqualStrings("3.9M", count_text(3_850_000));
+    ui.end_build();
 }

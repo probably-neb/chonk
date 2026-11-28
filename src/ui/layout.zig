@@ -1,612 +1,426 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const ui = @import("ui.zig");
 const Box = ui.Box;
 const Axis = ui.Axis;
 const Size = ui.Size;
-const SizeKind = ui.SizeKind;
-const Rect = ui.Rect;
-const BoxFlags = ui.BoxFlags;
 
-/// Run the full layout algorithm on a box tree rooted at `root`.
-/// Sets `root.rect` to the screen bounds, then runs all 5 passes
-/// for X, then all 5 passes for Y.
-pub fn layout(root: *Box, screen_w: u16, screen_h: u16) void {
-    root.rect = .{ .col = 0, .row = 0, .w = screen_w, .h = screen_h };
-    root.fixed_size = .{ @floatFromInt(screen_w), @floatFromInt(screen_h) };
-
-    layout_axis(root, .x);
-    layout_axis(root, .y);
-}
-
-fn layout_axis(root: *Box, comptime axis: Axis) void {
-    pass_standalone(root, axis);
-    pass_upwards_dependent(root, axis);
-    pass_downwards_dependent(root, axis);
-    pass_constraints(root, axis);
-    pass_position(root, axis);
-}
-
-// -----------------------------------------------------------------------
-// Pass 1: Standalone Sizes (cells, text_content)
-// -----------------------------------------------------------------------
-
-fn pass_standalone(root: *Box, comptime axis: Axis) void {
-    var current: ?*Box = root.first;
-    while (current) |box| {
-        resolve_standalone(box, axis);
-        current = tree_next_within(box, root);
+pub fn layout(root: *Box, screen_width_px: u16, screen_height_px: u16) void {
+    assert(root.parent == null);
+    root.pref_size = .{
+        .pixels(@floatFromInt(screen_width_px), 1),
+        .pixels(@floatFromInt(screen_height_px), 1),
+    };
+    root.rect = .{ .w = screen_width_px, .h = screen_height_px };
+    inline for (.{ Axis.x, Axis.y }) |axis| {
+        sizes_standalone(root, axis);
+        sizes_upwards(root, axis);
+        sizes_downwards(root, axis);
+        sizes_constrain(root, axis);
+        positions(root, axis);
     }
+    clip_rects(root);
 }
 
-fn resolve_standalone(box: *Box, comptime axis: Axis) void {
-    const axis_index = @backingInt(axis);
-    const size = box.pref_size[axis_index];
-    switch (size.kind) {
-        .pixels => box.fixed_size[axis_index] = size.value,
-        .text_content => {
-            if (axis == .x) {
-                box.fixed_size[axis_index] = box.text_sizing[axis_index] + size.value + @as(f32, @floatFromInt(box.text_padding)) * 2;
-            } else {
-                box.fixed_size[axis_index] = 1 + size.value;
-            }
-        },
-        else => {},
-    }
+const Insets = struct { before: f32, after: f32 };
+
+fn insets(box: *const Box, comptime axis: Axis) Insets {
+    const border = if (box.flags.draw_border) box.border_width_px else 0;
+    const padding = box.padding_px[@backingInt(axis)];
+    const side_before = if (axis == .x) box.flags.draw_side_left else box.flags.draw_side_top;
+    const side_after = if (axis == .x) box.flags.draw_side_right else box.flags.draw_side_bottom;
+    return .{
+        .before = padding + if (side_before) border else 0,
+        .after = padding + if (side_after) border else 0,
+    };
 }
 
-// -----------------------------------------------------------------------
-// Pass 2: Upwards-Dependent Sizes (parent_pct)
-// -----------------------------------------------------------------------
-
-fn pass_upwards_dependent(root: *Box, comptime axis: Axis) void {
-    var current: ?*Box = root.first;
-    while (current) |box| {
-        resolve_upwards(box, axis);
-        current = tree_next_within(box, root);
-    }
-}
-
-fn resolve_upwards(box: *Box, comptime axis: Axis) void {
-    const axis_index = @backingInt(axis);
-    if (box.pref_size[axis_index].kind != .parent_pct) return;
-
-    const frac = box.pref_size[axis_index].value;
-    const avail = ancestor_resolved_size(box, axis);
-    box.fixed_size[axis_index] = @round(avail * frac);
-}
-
-fn ancestor_resolved_size(box: *Box, comptime axis: Axis) f32 {
-    const axis_index = @backingInt(axis);
-    var parent = box.parent;
-    while (parent) |ancestor| {
-        const kind = ancestor.pref_size[axis_index].kind;
-        if (kind == .pixels or kind == .text_content or kind == .null) {
-            const insets = border_insets(ancestor);
-            return @max(ancestor.fixed_size[axis_index] - insets.before[axis_index] - insets.after[axis_index], 0);
-        }
-        if (kind == .parent_pct and ancestor.fixed_size[axis_index] > 0) {
-            const insets = border_insets(ancestor);
-            return @max(ancestor.fixed_size[axis_index] - insets.before[axis_index] - insets.after[axis_index], 0);
-        }
-        // A children_sum ancestor's size is defined by its children, so
-        // resolving against it (or any ancestor above it) creates a
-        // circular dependency that inflates the children_sum container.
-        // Return 0 and let the position pass fill cross-axis children
-        // to the available space once children_sum is known.
-        // Note: raddebugger walks past children_sum here, but their
-        // position pass has no "fill to available" cross-axis logic,
-        // so they don't use parent_pct for cross-axis fill in
-        // children_sum containers the way we do.
-        if (kind == .children_sum) return 0;
-        parent = ancestor.parent;
-    }
-    return 0;
-}
-
-// -----------------------------------------------------------------------
-// Pass 3: Downwards-Dependent Sizes (children_sum) — post-order
-// -----------------------------------------------------------------------
-
-fn pass_downwards_dependent(root: *Box, comptime axis: Axis) void {
-    post_order_walk(root, axis);
-}
-
-fn post_order_walk(node: *Box, comptime axis: Axis) void {
-    var next_child = node.first;
-    while (next_child) |child| {
-        post_order_walk(child, axis);
-        next_child = child.next;
-    }
-    resolve_downwards(node, axis);
-}
-
-fn resolve_downwards(box: *Box, comptime axis: Axis) void {
-    const axis_index = @backingInt(axis);
-    if (box.pref_size[axis_index].kind != .children_sum) return;
-
-    const insets = border_insets(box);
-
-    if (axis == box.child_layout_axis) {
-        var sum: f32 = 0;
-        var next_child = box.first;
-        while (next_child) |child| {
-            if (!is_floating(child, axis)) {
-                sum += child.fixed_size[axis_index];
-            }
-            next_child = child.next;
-        }
-        box.fixed_size[axis_index] = sum + insets.before[axis_index] + insets.after[axis_index];
-    } else {
-        var max_cross: f32 = 0;
-        var next_child = box.first;
-        while (next_child) |child| {
-            if (!is_floating(child, axis)) {
-                max_cross = @max(max_cross, child.fixed_size[axis_index]);
-            }
-            next_child = child.next;
-        }
-        box.fixed_size[axis_index] = max_cross + insets.before[axis_index] + insets.after[axis_index];
-    }
-}
-
-// -----------------------------------------------------------------------
-// Pass 4: Constraint Enforcement
-// -----------------------------------------------------------------------
-
-fn pass_constraints(root: *Box, comptime axis: Axis) void {
-    constrain_subtree(root, axis);
-}
-
-fn constrain_subtree(parent: *Box, comptime axis: Axis) void {
-    const axis_index = @backingInt(axis);
-    const insets = border_insets(parent);
-    const avail = @max(parent.fixed_size[axis_index] - insets.before[axis_index] - insets.after[axis_index], 0);
-    const allow_overflow = if (axis == .x) parent.flags.allow_overflow_x else parent.flags.allow_overflow_y;
-
-    if (!allow_overflow) {
-        if (axis == parent.child_layout_axis) {
-            constrain_layout_axis(parent, axis, avail);
-        } else {
-            constrain_cross_axis(parent, axis, avail);
-        }
-    }
-
-    // When a parent allows overflow, its size is now finalized —
-    // re-resolve ParentPct children against it.
-    if (allow_overflow) {
-        var next_child = parent.first;
-        while (next_child) |child| {
-            if (child.pref_size[axis_index].kind == .parent_pct) {
-                child.fixed_size[axis_index] = avail * child.pref_size[axis_index].value;
-            }
-            next_child = child.next;
-        }
-    }
-
-    // Enforce min_size.
-    {
-        var next_child = parent.first;
-        while (next_child) |child| {
-            child.fixed_size[axis_index] = @max(child.fixed_size[axis_index], child.min_size[axis_index]);
-            next_child = child.next;
-        }
-    }
-
-    var next_child = parent.first;
-    while (next_child) |child| {
-        constrain_subtree(child, axis);
-        next_child = child.next;
-    }
-}
-
-fn constrain_layout_axis(parent: *Box, comptime axis: Axis, avail: f32) void {
-    const axis_index = @backingInt(axis);
-    var total: f32 = 0;
-    var total_weighted: f32 = 0;
-
-    var next_child = parent.first;
-    while (next_child) |child| {
-        if (!is_floating(child, axis)) {
-            total += child.fixed_size[axis_index];
-            total_weighted += child.fixed_size[axis_index] * (1.0 - child.pref_size[axis_index].strictness);
-        }
-        next_child = child.next;
-    }
-
-    const violation = total - avail;
-    if (violation <= 0 or total_weighted <= 0) return;
-
-    const fixup_pct = @min(violation / total_weighted, 1.0);
-
-    next_child = parent.first;
-    while (next_child) |child| {
-        if (!is_floating(child, axis)) {
-            const fixup = @max(child.fixed_size[axis_index] * (1.0 - child.pref_size[axis_index].strictness), 0);
-            child.fixed_size[axis_index] -= fixup * fixup_pct;
-        }
-        next_child = child.next;
-    }
-}
-
-fn constrain_cross_axis(parent: *Box, comptime axis: Axis, avail: f32) void {
-    const axis_index = @backingInt(axis);
-
-    var next_child = parent.first;
-    while (next_child) |child| {
-        if (!is_floating(child, axis)) {
-            child.fixed_size[axis_index] = @min(child.fixed_size[axis_index], avail);
-        }
-        next_child = child.next;
-    }
-}
-
-// -----------------------------------------------------------------------
-// Pass 5: Positioning
-// -----------------------------------------------------------------------
-
-fn pass_position(root: *Box, comptime axis: Axis) void {
-    position_subtree(root, axis);
-}
-
-fn position_subtree(parent: *Box, comptime axis: Axis) void {
-    const axis_index = @backingInt(axis);
-    const insets = border_insets(parent);
-
-    const parent_origin: f32 = if (axis == .x)
-        @floatFromInt(parent.rect.col)
-    else
-        @floatFromInt(parent.rect.row);
-
-    const avail = @max(parent.fixed_size[axis_index] - insets.before[axis_index] - insets.after[axis_index], 0);
-    var cursor: f32 = parent_origin + insets.before[axis_index] - parent.view_off[axis_index];
-
-    var next_child = parent.first;
-    while (next_child) |child| {
-        if (is_floating(child, axis)) {
-            const pos = child.fixed_position[axis_index];
-            set_rect_axis(child, axis, pos, child.fixed_size[axis_index]);
-        } else {
-            const size = snap(child.fixed_size[axis_index]);
-            if (axis == parent.child_layout_axis) {
-                set_rect_axis(child, axis, snap(cursor), size);
-                cursor += child.fixed_size[axis_index];
-            } else {
-                const cross_pos = parent_origin + insets.before[axis_index];
-                if (child.fixed_size[axis_index] <= 0) {
-                    child.fixed_size[axis_index] = avail;
-                }
-                set_rect_axis(child, axis, snap(cross_pos), snap(child.fixed_size[axis_index]));
-            }
-        }
-
-        child.fixed_size[axis_index] = @floatFromInt(rect_size(child, axis));
-
-        position_subtree(child, axis);
-        next_child = child.next;
-    }
-}
-
-fn set_rect_axis(box: *Box, comptime axis: Axis, pos: f32, size: f32) void {
-    const clamped_pos = clamp_u16(pos);
-    const clamped_size = clamp_u16(size);
-    if (axis == .x) {
-        box.rect.col = clamped_pos;
-        box.rect.w = clamped_size;
-    } else {
-        box.rect.row = clamped_pos;
-        box.rect.h = clamped_size;
-    }
-}
-
-fn rect_size(box: *const Box, comptime axis: Axis) u16 {
-    return if (axis == .x) box.rect.w else box.rect.h;
-}
-
-// -----------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------
-
-fn border_insets(box: *const Box) struct { before: [2]f32, after: [2]f32 } {
-    var before = [2]f32{ 0, 0 };
-    var after = [2]f32{ 0, 0 };
-    if (box.flags.draw_border) {
-        if (box.flags.draw_side_left) before[0] = 1;
-        if (box.flags.draw_side_right) after[0] = 1;
-        if (box.flags.draw_side_top) before[1] = 1;
-        if (box.flags.draw_side_bottom) after[1] = 1;
-    }
-    return .{ .before = before, .after = after };
+fn size_inner(box: *const Box, comptime axis: Axis) f32 {
+    const box_insets = insets(box, axis);
+    return @max(box.fixed_size[@backingInt(axis)] - box_insets.before - box_insets.after, 0);
 }
 
 fn is_floating(box: *const Box, comptime axis: Axis) bool {
     return if (axis == .x) box.flags.floating_x else box.flags.floating_y;
 }
 
-fn tree_next_within(current: *Box, root: *const Box) ?*Box {
-    if (current.first) |first_child| return first_child;
+fn gaps_total(box: *const Box, comptime axis: Axis) f32 {
+    if (axis != box.child_layout_axis) return 0;
+    var flow_count: u32 = 0;
+    var child = box.first;
+    while (child) |c| : (child = c.next) {
+        if (!is_floating(c, axis)) flow_count += 1;
+    }
+    if (flow_count <= 1) return 0;
+    return box.child_gap_px * @as(f32, @floatFromInt(flow_count - 1));
+}
 
-    var node = current;
-    while (true) {
-        if (node == root) return null;
-        if (node.next) |sibling| return sibling;
-        node = node.parent orelse return null;
-        if (node == root) return null;
+fn size_available(box: *const Box, comptime axis: Axis) f32 {
+    return @max(size_inner(box, axis) - gaps_total(box, axis), 0);
+}
+
+fn sizes_standalone(root: *Box, comptime axis: Axis) void {
+    const axis_index = @backingInt(axis);
+    var node: ?*Box = root;
+    while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
+        const size = box.pref_size[axis_index];
+        switch (size.kind) {
+            .pixels => box.fixed_size[axis_index] = size.value,
+            .text => {
+                const box_insets = insets(box, axis);
+                box.fixed_size[axis_index] = @ceil(box.text_size_px[axis_index]) +
+                    box_insets.before + box_insets.after;
+            },
+            .none, .parent_fraction, .children_sum => {},
+        }
     }
 }
 
-fn snap(v: f32) f32 {
-    return @trunc(v);
+fn sizes_upwards(root: *Box, comptime axis: Axis) void {
+    const axis_index = @backingInt(axis);
+    var node: ?*Box = root.first;
+    while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
+        const size = box.pref_size[axis_index];
+        if (size.kind != .parent_fraction) continue;
+        const parent = box.parent.?;
+        if (parent.pref_size[axis_index].kind == .children_sum) {
+            box.fixed_size[axis_index] = 0;
+        } else {
+            box.fixed_size[axis_index] = @round(size_available(parent, axis) * size.value);
+        }
+    }
 }
 
-fn clamp_u16(v: f32) u16 {
-    if (v <= 0) return 0;
-    if (v >= 65535) return 65535;
-    return @intFromFloat(v);
+fn sizes_downwards(root: *Box, comptime axis: Axis) void {
+    const axis_index = @backingInt(axis);
+    var node: ?*Box = ui.tree_first_post_order(root);
+    while (node) |box| : (node = ui.tree_next_post_order(box, root)) {
+        if (box.pref_size[axis_index].kind != .children_sum) continue;
+        var main_sum: f32 = 0;
+        var cross_max: f32 = 0;
+        var child = box.first;
+        while (child) |c| : (child = c.next) {
+            if (is_floating(c, axis)) continue;
+            main_sum += c.fixed_size[axis_index];
+            cross_max = @max(cross_max, c.fixed_size[axis_index]);
+        }
+        const is_main = axis == box.child_layout_axis;
+        const content = if (is_main) main_sum + gaps_total(box, axis) else cross_max;
+        const box_insets = insets(box, axis);
+        box.fixed_size[axis_index] = content + box_insets.before + box_insets.after;
+    }
 }
 
-// -----------------------------------------------------------------------
-// Tests
-// -----------------------------------------------------------------------
+fn sizes_constrain(root: *Box, comptime axis: Axis) void {
+    var node: ?*Box = root;
+    while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
+        if (box.first == null) continue;
+        const allow_overflow = switch (axis) {
+            .x => box.flags.allow_overflow_x,
+            .y => box.flags.allow_overflow_y,
+        };
+        if (allow_overflow) {
+            children_fractions_resolve(box, axis);
+        } else if (axis == box.child_layout_axis) {
+            children_shrink(box, axis);
+        } else {
+            children_clamp(box, axis);
+        }
+        children_min_sizes_apply(box, axis);
+    }
+}
 
-const assert = std.debug.assert;
+fn children_fractions_resolve(parent: *Box, comptime axis: Axis) void {
+    const axis_index = @backingInt(axis);
+    const available = size_available(parent, axis);
+    var child = parent.first;
+    while (child) |c| : (child = c.next) {
+        const size = c.pref_size[axis_index];
+        if (size.kind != .parent_fraction) continue;
+        c.fixed_size[axis_index] = @round(available * size.value);
+    }
+}
+
+fn children_shrink(parent: *Box, comptime axis: Axis) void {
+    const axis_index = @backingInt(axis);
+    var total: f32 = 0;
+    var total_flexible: f32 = 0;
+    var child = parent.first;
+    while (child) |c| : (child = c.next) {
+        if (is_floating(c, axis)) continue;
+        total += c.fixed_size[axis_index];
+        total_flexible += c.fixed_size[axis_index] * (1 - c.pref_size[axis_index].strictness);
+    }
+    const violation = total - size_available(parent, axis);
+    if (violation <= 0 or total_flexible <= 0) return;
+
+    const shrink_fraction = @min(violation / total_flexible, 1);
+    child = parent.first;
+    while (child) |c| : (child = c.next) {
+        if (is_floating(c, axis)) continue;
+        const flexible = c.fixed_size[axis_index] * (1 - c.pref_size[axis_index].strictness);
+        c.fixed_size[axis_index] -= @max(flexible, 0) * shrink_fraction;
+        assert(c.fixed_size[axis_index] >= -0.001);
+    }
+}
+
+fn children_clamp(parent: *Box, comptime axis: Axis) void {
+    const axis_index = @backingInt(axis);
+    const inner = size_inner(parent, axis);
+    var child = parent.first;
+    while (child) |c| : (child = c.next) {
+        if (!is_floating(c, axis)) c.fixed_size[axis_index] = @min(c.fixed_size[axis_index], inner);
+    }
+}
+
+fn children_min_sizes_apply(parent: *Box, comptime axis: Axis) void {
+    const axis_index = @backingInt(axis);
+    var child = parent.first;
+    while (child) |c| : (child = c.next) {
+        c.fixed_size[axis_index] = @max(c.fixed_size[axis_index], c.min_size[axis_index]);
+    }
+}
+
+fn positions(root: *Box, comptime axis: Axis) void {
+    var node: ?*Box = root;
+    while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
+        if (box.first == null) continue;
+        if (axis == box.child_layout_axis) {
+            children_position_main(box, axis);
+        } else {
+            children_position_cross(box, axis);
+        }
+    }
+}
+
+fn children_position_main(parent: *Box, comptime axis: Axis) void {
+    const axis_index = @backingInt(axis);
+    const parent_insets = insets(parent, axis);
+    const gap = parent.child_gap_px;
+    var used: f32 = 0;
+    var child = parent.first;
+    while (child) |c| : (child = c.next) {
+        if (!is_floating(c, axis)) used += c.fixed_size[axis_index] + gap;
+    }
+    used = @max(used - gap, 0);
+    const free = @max(size_inner(parent, axis) - used, 0);
+    const origin: f32 = @floatFromInt(rect_position(parent, axis));
+    var cursor = origin + parent_insets.before - parent.view_offset[axis_index] +
+        free * parent.child_align[axis_index].factor();
+
+    child = parent.first;
+    while (child) |c| : (child = c.next) {
+        if (is_floating(c, axis)) {
+            rect_axis_set(c, axis, c.fixed_position[axis_index], c.fixed_size[axis_index]);
+        } else {
+            rect_axis_set(c, axis, cursor, c.fixed_size[axis_index]);
+            cursor += c.fixed_size[axis_index] + gap;
+        }
+    }
+    parent.view_bounds[axis_index] = used + parent_insets.before + parent_insets.after;
+}
+
+fn children_position_cross(parent: *Box, comptime axis: Axis) void {
+    const axis_index = @backingInt(axis);
+    const parent_insets = insets(parent, axis);
+    const inner = size_inner(parent, axis);
+    const origin: f32 = @floatFromInt(rect_position(parent, axis));
+    const start = origin + parent_insets.before - parent.view_offset[axis_index];
+    var extent_max: f32 = 0;
+    var child = parent.first;
+    while (child) |c| : (child = c.next) {
+        if (is_floating(c, axis)) {
+            rect_axis_set(c, axis, c.fixed_position[axis_index], c.fixed_size[axis_index]);
+            continue;
+        }
+        if (c.fixed_size[axis_index] <= 0) c.fixed_size[axis_index] = inner;
+        const free = @max(inner - c.fixed_size[axis_index], 0);
+        rect_axis_set(
+            c,
+            axis,
+            start + free * parent.child_align[axis_index].factor(),
+            c.fixed_size[axis_index],
+        );
+        extent_max = @max(extent_max, c.fixed_size[axis_index]);
+    }
+    parent.view_bounds[axis_index] = extent_max + parent_insets.before + parent_insets.after;
+}
+
+fn rect_position(box: *const Box, comptime axis: Axis) i32 {
+    return if (axis == .x) box.rect.x else box.rect.y;
+}
+
+fn rect_axis_set(box: *Box, comptime axis: Axis, position: f32, size: f32) void {
+    assert(std.math.isFinite(position) and std.math.isFinite(size));
+    const start = pixel_snap(position);
+    const end = pixel_snap(position + @max(size, 0));
+    assert(end >= start);
+    if (axis == .x) {
+        box.rect.x = start;
+        box.rect.w = end - start;
+    } else {
+        box.rect.y = start;
+        box.rect.h = end - start;
+    }
+}
+
+fn pixel_snap(value: f32) i32 {
+    const limit: f32 = 1 << 24;
+    return @intFromFloat(@round(std.math.clamp(value, -limit, limit)));
+}
+
+fn clip_rects(root: *Box) void {
+    root.clip_rect = root.rect;
+    var node: ?*Box = root.first;
+    while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
+        const parent = box.parent.?;
+        const inherited = parent.clip_rect;
+        box.clip_rect = if (parent.flags.clip) inherited.intersect(parent.rect) else inherited;
+    }
+}
+
 const testing = std.testing;
-const base = @import("base");
-const Arena = base.Arena;
 
-fn make_box(arena: *Arena) !*Box {
-    const b = try arena.create(Box);
-    b.* = .{};
-    return b;
-}
-
-fn link(parent: *Box, child: *Box) void {
-    ui.push_child(parent, child);
+fn test_tree(boxes: []Box, parents: []const ?u32) *Box {
+    assert(boxes.len == parents.len);
+    for (boxes, parents) |*box, parent| {
+        if (parent) |parent_index| ui.push_child(&boxes[parent_index], box);
+    }
+    return &boxes[0];
 }
 
 test "three equal children in a row" {
-    var arena = try Arena.init(.{});
-    defer arena.deinit();
-
-    const root = try make_box(&arena);
-    root.pref_size = .{ Size.pixels(30, 1), Size.pixels(10, 1) };
+    var boxes: [4]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0, 0, 0 });
     root.child_layout_axis = .x;
-
-    var children: [3]*Box = undefined;
-    for (&children) |*cp| {
-        const c = try make_box(&arena);
-        c.pref_size = .{ Size.pixels(10, 1), Size.pixels(10, 1) };
-        link(root, c);
-        cp.* = c;
+    for (boxes[1..]) |*child| child.pref_size = .{ .pixels(10, 1), .pixels(10, 1) };
+    layout(root, 30, 10);
+    for (boxes[1..], 0..) |child, index| {
+        try testing.expectEqual(
+            ui.Rect{ .x = @intCast(index * 10), .y = 0, .w = 10, .h = 10 },
+            child.rect,
+        );
     }
-
-    layout(root, 30, 10);
-
-    try testing.expectEqual(@as(u16, 0), children[0].rect.col);
-    try testing.expectEqual(@as(u16, 10), children[0].rect.w);
-    try testing.expectEqual(@as(u16, 10), children[1].rect.col);
-    try testing.expectEqual(@as(u16, 10), children[1].rect.w);
-    try testing.expectEqual(@as(u16, 20), children[2].rect.col);
-    try testing.expectEqual(@as(u16, 10), children[2].rect.w);
 }
 
-test "parent_pct child" {
-    var arena = try Arena.init(.{});
-    defer arena.deinit();
-
-    const root = try make_box(&arena);
-    root.pref_size = .{ Size.pixels(20, 1), Size.pixels(10, 1) };
+test "parent fraction child" {
+    var boxes: [2]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0 });
     root.child_layout_axis = .x;
-
-    const child = try make_box(&arena);
-    child.pref_size = .{ Size.pct(0.5, 1), Size.pct(1, 1) };
-    link(root, child);
-
+    boxes[1].pref_size = .{ .fraction(0.5, 1), .fraction(1, 1) };
     layout(root, 20, 10);
-
-    try testing.expectEqual(@as(u16, 10), child.rect.w);
-    try testing.expectEqual(@as(u16, 10), child.rect.h);
+    try testing.expectEqual(ui.Rect{ .w = 10, .h = 10 }, boxes[1].rect);
 }
 
-test "children_sum parent" {
-    var arena = try Arena.init(.{});
-    defer arena.deinit();
-
-    const root = try make_box(&arena);
-    root.pref_size = .{ Size.pixels(100, 1), Size.pixels(100, 1) };
-    root.child_layout_axis = .y;
-
-    const container = try make_box(&arena);
-    container.pref_size = .{ Size.children(1), Size.children(1) };
+test "children sum parent with gap and padding" {
+    var boxes: [5]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0, 1, 1, 1 });
+    const container = &boxes[1];
+    container.pref_size = .{ .children(1), .children(1) };
     container.child_layout_axis = .x;
-    link(root, container);
-
-    const c1 = try make_box(&arena);
-    c1.pref_size = .{ Size.pixels(5, 1), Size.pixels(8, 1) };
-    link(container, c1);
-
-    const c2 = try make_box(&arena);
-    c2.pref_size = .{ Size.pixels(10, 1), Size.pixels(6, 1) };
-    link(container, c2);
-
-    const c3 = try make_box(&arena);
-    c3.pref_size = .{ Size.pixels(8, 1), Size.pixels(4, 1) };
-    link(container, c3);
-
+    container.child_gap_px = 2;
+    container.padding_px = .{ 1, 3 };
+    boxes[2].pref_size = .{ .pixels(5, 1), .pixels(8, 1) };
+    boxes[3].pref_size = .{ .pixels(10, 1), .pixels(6, 1) };
+    boxes[4].pref_size = .{ .pixels(8, 1), .pixels(4, 1) };
     layout(root, 100, 100);
-
-    try testing.expectEqual(@as(u16, 23), container.rect.w);
-    try testing.expectEqual(@as(u16, 8), container.rect.h);
+    try testing.expectEqual(@as(i32, 5 + 10 + 8 + 2 * 2 + 1 * 2), container.rect.w);
+    try testing.expectEqual(@as(i32, 8 + 3 * 2), container.rect.h);
+    try testing.expectEqual(@as(i32, 1 + 5 + 2), boxes[3].rect.x);
 }
 
-test "overflow with strictness" {
-    var arena = try Arena.init(.{});
-    defer arena.deinit();
-
-    const root = try make_box(&arena);
-    root.pref_size = .{ Size.pixels(30, 1), Size.pixels(10, 1) };
+test "overflow shrinks only flexible children" {
+    var boxes: [3]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0, 0 });
     root.child_layout_axis = .x;
-
-    const strict = try make_box(&arena);
-    strict.pref_size = .{ Size.pixels(20, 1), Size.pixels(10, 1) };
-    link(root, strict);
-
-    const flex = try make_box(&arena);
-    flex.pref_size = .{ Size.pixels(20, 1), Size.pixels(10, 1) };
-    link(root, flex);
-
+    boxes[1].pref_size = .{ .pixels(20, 1), .pixels(10, 1) };
+    boxes[2].pref_size = .{ .pixels(20, 0), .pixels(10, 1) };
     layout(root, 30, 10);
-
-    try testing.expectEqual(@as(u16, 20), strict.rect.w);
-    try testing.expect(flex.rect.w <= 10);
+    try testing.expectEqual(@as(i32, 20), boxes[1].rect.w);
+    try testing.expectEqual(@as(i32, 10), boxes[2].rect.w);
 }
 
-test "nested row inside column" {
-    var arena = try Arena.init(.{});
-    defer arena.deinit();
-
-    const root = try make_box(&arena);
-    root.pref_size = .{ Size.pixels(40, 1), Size.pixels(20, 1) };
-    root.child_layout_axis = .y;
-
-    const row = try make_box(&arena);
-    row.pref_size = .{ Size.pct(1, 1), Size.pixels(5, 1) };
-    row.child_layout_axis = .x;
-    link(root, row);
-
-    const left = try make_box(&arena);
-    left.pref_size = .{ Size.pixels(20, 1), Size.pct(1, 1) };
-    link(row, left);
-
-    const right = try make_box(&arena);
-    right.pref_size = .{ Size.pixels(20, 1), Size.pct(1, 1) };
-    link(row, right);
-
-    layout(root, 40, 20);
-
-    try testing.expectEqual(@as(u16, 0), row.rect.col);
-    try testing.expectEqual(@as(u16, 0), row.rect.row);
-    try testing.expectEqual(@as(u16, 40), row.rect.w);
-    try testing.expectEqual(@as(u16, 5), row.rect.h);
-
-    try testing.expectEqual(@as(u16, 0), left.rect.col);
-    try testing.expectEqual(@as(u16, 20), left.rect.w);
-    try testing.expectEqual(@as(u16, 20), right.rect.col);
-    try testing.expectEqual(@as(u16, 20), right.rect.w);
+test "fill takes the space left after strict siblings" {
+    var boxes: [4]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0, 0, 0 });
+    root.child_layout_axis = .x;
+    root.child_gap_px = 5;
+    boxes[1].pref_size = .{ .pixels(20, 1), .pixels(10, 1) };
+    boxes[2].pref_size = .{ Size.fill, .pixels(10, 1) };
+    boxes[3].pref_size = .{ .pixels(30, 1), .pixels(10, 1) };
+    layout(root, 100, 10);
+    try testing.expectEqual(@as(i32, 100 - 20 - 30 - 10), boxes[2].rect.w);
+    try testing.expectEqual(@as(i32, 100 - 30), boxes[3].rect.x);
 }
 
-test "floating box uses fixed_position" {
-    var arena = try Arena.init(.{});
-    defer arena.deinit();
+test "child alignment centers on both axes" {
+    var boxes: [2]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0 });
+    root.child_align = .{ .center, .center };
+    boxes[1].pref_size = .{ .pixels(10, 1), .pixels(4, 1) };
+    layout(root, 30, 20);
+    try testing.expectEqual(ui.Rect{ .x = 10, .y = 8, .w = 10, .h = 4 }, boxes[1].rect);
+}
 
-    const root = try make_box(&arena);
-    root.pref_size = .{ Size.pixels(80, 1), Size.pixels(24, 1) };
-    root.child_layout_axis = .y;
-
-    const normal = try make_box(&arena);
-    normal.pref_size = .{ Size.pct(1, 1), Size.pixels(5, 1) };
-    link(root, normal);
-
-    const floating = try make_box(&arena);
-    floating.pref_size = .{ Size.pixels(10, 1), Size.pixels(3, 1) };
-    floating.flags.floating_x = true;
-    floating.flags.floating_y = true;
-    floating.fixed_position = .{ 30, 10 };
-    link(root, floating);
-
+test "floating box uses fixed position" {
+    var boxes: [3]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0, 0 });
+    boxes[1].pref_size = .{ .fraction(1, 1), .pixels(5, 1) };
+    boxes[2].pref_size = .{ .pixels(10, 1), .pixels(3, 1) };
+    boxes[2].flags.floating_x = true;
+    boxes[2].flags.floating_y = true;
+    boxes[2].fixed_position = .{ 30, 10 };
     layout(root, 80, 24);
-
-    try testing.expectEqual(@as(u16, 30), floating.rect.col);
-    try testing.expectEqual(@as(u16, 10), floating.rect.row);
-    try testing.expectEqual(@as(u16, 10), floating.rect.w);
-    try testing.expectEqual(@as(u16, 3), floating.rect.h);
+    try testing.expectEqual(ui.Rect{ .x = 30, .y = 10, .w = 10, .h = 3 }, boxes[2].rect);
 }
 
 test "border insets reduce available space" {
-    var arena = try Arena.init(.{});
-    defer arena.deinit();
-
-    const root = try make_box(&arena);
-    root.pref_size = .{ Size.pixels(20, 1), Size.pixels(10, 1) };
-    root.child_layout_axis = .x;
-    root.flags.draw_border = true;
-    root.flags.draw_side_left = true;
-    root.flags.draw_side_right = true;
-    root.flags.draw_side_top = true;
-    root.flags.draw_side_bottom = true;
-
-    const child = try make_box(&arena);
-    child.pref_size = .{ Size.pct(1, 1), Size.pct(1, 1) };
-    link(root, child);
-
+    var boxes: [2]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0 });
+    root.flags = ui.BoxFlags.border_all;
+    root.border_width_px = 2;
+    boxes[1].pref_size = .{ .fraction(1, 1), .fraction(1, 1) };
     layout(root, 20, 10);
-
-    try testing.expectEqual(@as(u16, 1), child.rect.col);
-    try testing.expectEqual(@as(u16, 1), child.rect.row);
-    try testing.expectEqual(@as(u16, 18), child.rect.w);
-    try testing.expectEqual(@as(u16, 8), child.rect.h);
+    try testing.expectEqual(ui.Rect{ .x = 2, .y = 2, .w = 16, .h = 6 }, boxes[1].rect);
 }
 
-test "text_content sizing" {
-    var arena = try Arena.init(.{});
-    defer arena.deinit();
-
-    const root = try make_box(&arena);
-    root.pref_size = .{ Size.pixels(80, 1), Size.pixels(24, 1) };
-    root.child_layout_axis = .y;
-
-    const label = try make_box(&arena);
-    label.display_string = "Hello";
-    label.text_padding = 1;
-    label.pref_size = .{ Size.text(0, 1), Size.text(0, 1) };
-    link(root, label);
-
+test "text size adds padding" {
+    var boxes: [2]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0 });
+    boxes[1].text_size_px = .{ 5, 1 };
+    boxes[1].padding_px = .{ 1, 0 };
+    boxes[1].pref_size = .{ .text(1), .text(1) };
     layout(root, 80, 24);
-
-    // "Hello" = 5 chars + 1 padding * 2 = 7
-    try testing.expectEqual(@as(u16, 7), label.rect.w);
-    try testing.expectEqual(@as(u16, 1), label.rect.h);
+    try testing.expectEqual(ui.Rect{ .w = 7, .h = 1 }, boxes[1].rect);
 }
 
-test "parent_pct child inside children_sum row fills sibling height" {
-    var arena = try Arena.init(.{});
-    defer arena.deinit();
-
-    // Simulates the counter-row pattern from basic_ui:
-    //   root (cells 80x24, axis .y)
-    //     panel (pct(1) x children(1), axis .y)
-    //       row (pct(1) x children(1), axis .x)
-    //         label  (text x pct(1,0))   <-- should fill row height, NOT root height
-    //         button (cells 7x3)
-
-    const root = try make_box(&arena);
-    root.pref_size = .{ Size.pixels(80, 1), Size.pixels(24, 1) };
-    root.child_layout_axis = .y;
-
-    const panel = try make_box(&arena);
-    panel.pref_size = .{ Size.pct(1, 1), Size.children(1) };
-    panel.child_layout_axis = .y;
-    link(root, panel);
-
-    const row = try make_box(&arena);
-    row.pref_size = .{ Size.pct(1, 1), Size.children(1) };
-    row.child_layout_axis = .x;
-    link(panel, row);
-
-    const label = try make_box(&arena);
-    label.display_string = "Apples:";
-    label.pref_size = .{ Size.text(0, 1), Size.pct(1, 0) };
-    link(row, label);
-
-    const button = try make_box(&arena);
-    button.pref_size = .{ Size.pixels(7, 1), Size.pixels(3, 1) };
-    link(row, button);
-
+test "fraction child inside a children sum row fills the row height" {
+    var boxes: [5]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0, 1, 2, 2 });
+    boxes[1].pref_size = .{ .fraction(1, 1), .children(1) };
+    boxes[2].pref_size = .{ .fraction(1, 1), .children(1) };
+    boxes[2].child_layout_axis = .x;
+    boxes[3].text_size_px = .{ 7, 1 };
+    boxes[3].pref_size = .{ .text(1), .fraction(1, 0) };
+    boxes[4].pref_size = .{ .pixels(7, 1), .pixels(3, 1) };
     layout(root, 80, 24);
+    try testing.expectEqual(@as(i32, 3), boxes[2].rect.h);
+    try testing.expectEqual(@as(i32, 3), boxes[1].rect.h);
+    try testing.expectEqual(@as(i32, 3), boxes[3].rect.h);
+}
 
-    // Row height comes from the button (tallest fixed child = 3).
-    try testing.expectEqual(@as(u16, 3), row.rect.h);
-    // Panel wraps its single row child.
-    try testing.expectEqual(@as(u16, 3), panel.rect.h);
-    // Label should fill the row height (3), NOT the root height (24).
-    try testing.expectEqual(@as(u16, 3), label.rect.h);
+test "scrolled children move up and are clipped by their parent" {
+    var boxes: [4]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0, 1, 1 });
+    boxes[1].pref_size = .{ .fraction(1, 1), .pixels(10, 1) };
+    boxes[1].flags.clip = true;
+    boxes[1].view_offset = .{ 0, 15 };
+    boxes[2].pref_size = .{ .fraction(1, 1), .pixels(10, 1) };
+    boxes[3].pref_size = .{ .fraction(1, 1), .pixels(10, 1) };
+    layout(root, 20, 30);
+    try testing.expectEqual(@as(i32, -15), boxes[2].rect.y);
+    try testing.expectEqual(@as(i32, -5), boxes[3].rect.y);
+    try testing.expectEqual(@as(f32, 20), boxes[1].view_bounds[1]);
+    try testing.expect(!boxes[2].hit(5, 0));
+    try testing.expect(boxes[3].hit(5, 4));
 }

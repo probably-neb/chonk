@@ -89,7 +89,11 @@ pub fn read(listing: *Listing, path: [*:0]const u8) void {
 
     listing.status = .complete;
     while (true) {
-        const rc = linux.getdents64(fd, listing.getdents_buffer.ptr, @intCast(listing.getdents_buffer.len));
+        const rc = linux.getdents64(
+            fd,
+            listing.getdents_buffer.ptr,
+            @intCast(listing.getdents_buffer.len),
+        );
         if (linux.errno(rc) != .SUCCESS) {
             listing.status = .read_failed;
             return;

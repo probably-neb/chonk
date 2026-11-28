@@ -8,18 +8,20 @@ const Module = struct {
 };
 
 const modules = [_]Module{
-    .{ .name = "base", .imports = &.{} },
     .{ .name = "fs-index", .imports = &.{} },
-    .{ .name = "text", .imports = &.{ "clay", "freetype", "harfbuzz", "raylib", "FiraSans-Regular.ttf" } },
-    .{ .name = "ui", .imports = &.{ "base", "bin", "clay", "raylib", "text" } },
-    .{ .name = "bin", .exe = "chonk", .imports = &.{ "clay", "fs-index", "raygui", "raylib", "text", "ui" } },
-    .{ .name = "bench-fs-index", .root = "bench/fs_index.zig", .exe = "bench-fs-index", .imports = &.{"fs-index"} },
+    .{ .name = "text", .imports = &.{ "freetype", "harfbuzz", "raylib", "FiraSans-Regular.ttf" } },
+    .{ .name = "ui", .imports = &.{ "raylib", "text" } },
+    .{ .name = "bin", .exe = "chonk", .imports = &.{ "fs-index", "raylib", "text", "ui" } },
+    .{
+        .name = "bench-fs-index",
+        .root = "bench/fs_index.zig",
+        .exe = "bench-fs-index",
+        .imports = &.{"fs-index"},
+    },
     .{ .name = "bench-floor", .root = "bench/floor.zig", .exe = "bench-floor", .imports = &.{} },
 };
 
 const exe_run_default = "chonk";
-
-const use_llvm = true;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -34,7 +36,10 @@ pub fn build(b: *std.Build) void {
     var compiled: [modules.len]*std.Build.Module = undefined;
     for (&modules, &compiled) |*module, *module_compiled| {
         module_compiled.* = b.createModule(.{
-            .root_source_file = b.path(module.root orelse b.fmt("src/{s}/{s}.zig", .{ module.name, module.name })),
+            .root_source_file = b.path(module.root orelse b.fmt("src/{s}/{s}.zig", .{
+                module.name,
+                module.name,
+            })),
             .target = target,
             .optimize = optimize,
         });
@@ -43,7 +48,8 @@ pub fn build(b: *std.Build) void {
 
     for (&modules, compiled) |*module, module_compiled| {
         for (module.imports) |import_name| {
-            const import = registry.get(import_name) orelse std.debug.panic("{s} imports unknown module {s}", .{ module.name, import_name });
+            const import = registry.get(import_name) orelse
+                std.debug.panic("{s} imports unknown module {s}", .{ module.name, import_name });
             module_compiled.addImport(import_name, import);
         }
         tests_add(b, module, module_compiled, test_step, check_step);
@@ -67,18 +73,17 @@ fn dependencies_register(
         .linkage = std.builtin.LinkMode.dynamic,
     });
     b.installArtifact(raylib.artifact("raylib"));
-    const clay = b.dependency("clay", .{ .target = target, .optimize = optimize });
     const freetype = b.dependency("mach-freetype", .{
         .target = target,
         .optimize = optimize,
         .enable_brotli = false,
     });
-    const font = b.createModule(.{ .root_source_file = b.path("src/assets/fonts/FiraSans-Regular.ttf") });
+    const font = b.createModule(.{
+        .root_source_file = b.path("src/assets/fonts/FiraSans-Regular.ttf"),
+    });
 
     const entries = [_]struct { []const u8, *std.Build.Module }{
         .{ "raylib", raylib.module("raylib") },
-        .{ "raygui", raylib.module("raygui") },
-        .{ "clay", clay.module("zclay") },
         .{ "freetype", freetype.module("mach-freetype") },
         .{ "harfbuzz", freetype.module("mach-harfbuzz") },
         .{ "FiraSans-Regular.ttf", font },
@@ -93,7 +98,7 @@ fn tests_add(
     test_step: *std.Build.Step,
     check_step: *std.Build.Step,
 ) void {
-    const tests = b.addTest(.{ .root_module = module_compiled, .use_llvm = use_llvm, .use_lld = use_llvm });
+    const tests = b.addTest(.{ .root_module = module_compiled });
     const tests_run = b.addRunArtifact(tests);
     test_step.dependOn(&tests_run.step);
     check_step.dependOn(&tests_run.step);
@@ -101,24 +106,30 @@ fn tests_add(
         .dependOn(&tests_run.step);
 }
 
-fn lib_add(b: *std.Build, module: *const Module, module_compiled: *std.Build.Module, check_step: *std.Build.Step) void {
+fn lib_add(
+    b: *std.Build,
+    module: *const Module,
+    module_compiled: *std.Build.Module,
+    check_step: *std.Build.Step,
+) void {
     const lib = b.addLibrary(.{
         .linkage = .static,
         .name = module.name,
         .root_module = module_compiled,
-        .use_llvm = use_llvm,
-        .use_lld = use_llvm,
     });
     b.installArtifact(lib);
     check_step.dependOn(&lib.step);
 }
 
-fn exe_add(b: *std.Build, exe_name: []const u8, module_compiled: *std.Build.Module, check_step: *std.Build.Step) void {
+fn exe_add(
+    b: *std.Build,
+    exe_name: []const u8,
+    module_compiled: *std.Build.Module,
+    check_step: *std.Build.Step,
+) void {
     const exe = b.addExecutable(.{
         .name = exe_name,
         .root_module = module_compiled,
-        .use_llvm = use_llvm,
-        .use_lld = use_llvm,
     });
     exe.root_module.addRPathSpecial("$ORIGIN/../lib");
     const exe_install = b.addInstallArtifact(exe, .{});

@@ -1,208 +1,190 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const rl = @import("raylib");
+
+pub const glyph_side_max_px = 256;
+const gutter_px = 1;
+const upload_side_max_px = glyph_side_max_px + 2 * gutter_px;
 
 pub const GlyphKey = struct {
     glyph_id: u32,
     pixel_size: u32,
+
+    fn hash(key: GlyphKey) u64 {
+        return std.hash.int((@as(u64, key.glyph_id) << 32) | key.pixel_size);
+    }
 };
 
 pub const GlyphEntry = struct {
     key: GlyphKey,
-
-    // Atlas placement
     x: i32,
     y: i32,
     w: i32,
     h: i32,
-
-    // FreeType metrics (pixel space)
     bearing_x: i32,
     bearing_y: i32,
-    advance_x_26_6: i32,
 };
 
 pub const GlyphCache = struct {
-    const Rect = struct {
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-    };
-
-    allocator: std.mem.Allocator,
     atlas: rl.Texture2D,
-    atlas_w: i32,
-    atlas_h: i32,
+    atlas_width_px: i32,
+    atlas_height_px: i32,
+    entries: []GlyphEntry,
+    entry_count: u32,
+    slots: []u32,
+    upload_rgba: []u8,
+    pen_x: i32,
+    pen_y: i32,
+    row_height: i32,
 
-    entries: std.ArrayList(GlyphEntry) = .empty,
-    map: std.AutoHashMapUnmanaged(u64, usize) = .empty,
-    clear_scratch_rgba: []u8,
+    pub fn init(gpa: std.mem.Allocator, atlas_side_px: i32, entry_count_max: u32) !GlyphCache {
+        assert(atlas_side_px >= upload_side_max_px);
+        assert(entry_count_max > 0);
+        const entries = try gpa.alloc(GlyphEntry, entry_count_max);
+        errdefer gpa.free(entries);
+        const slots = try gpa.alloc(u32, try std.math.ceilPowerOfTwo(u32, entry_count_max * 2));
+        errdefer gpa.free(slots);
+        const upload_rgba = try gpa.alloc(u8, upload_side_max_px * upload_side_max_px * 4);
+        errdefer gpa.free(upload_rgba);
 
-    // Row packer state
-    pen_x: i32 = 0,
-    pen_y: i32 = 0,
-    row_h: i32 = 0,
-
-    const pad: i32 = 1;
-
-    pub fn init(
-        allocator: std.mem.Allocator,
-        atlas_w: i32,
-        atlas_h: i32,
-    ) !GlyphCache {
-        const zero_pixels = try allocator.alloc(u8, @as(usize, @intCast(atlas_w * atlas_h * 4)));
-        defer allocator.free(zero_pixels);
-        @memset(zero_pixels, 0);
-
-        const image: rl.Image = .{
-            .data = zero_pixels.ptr,
-            .width = atlas_w,
-            .height = atlas_h,
-            .mipmaps = 1,
-            .format = rl.PixelFormat.uncompressed_r8g8b8a8,
-        };
-
+        const image = rl.genImageColor(atlas_side_px, atlas_side_px, rl.Color.blank);
+        defer rl.unloadImage(image);
         const atlas = try rl.loadTextureFromImage(image);
         rl.setTextureFilter(atlas, .bilinear);
 
-        const clear_scratch_rgba = allocator.alloc(u8, @as(usize, @intCast(atlas_w * atlas_h * 4))) catch {
-            rl.unloadTexture(atlas);
-            return error.OutOfMemory;
-        };
-        @memset(clear_scratch_rgba, 0);
-
-        return .{
-            .allocator = allocator,
+        var cache: GlyphCache = .{
             .atlas = atlas,
-            .atlas_w = atlas_w,
-            .atlas_h = atlas_h,
-            .clear_scratch_rgba = clear_scratch_rgba,
+            .atlas_width_px = atlas_side_px,
+            .atlas_height_px = atlas_side_px,
+            .entries = entries,
+            .entry_count = 0,
+            .slots = slots,
+            .upload_rgba = upload_rgba,
+            .pen_x = 0,
+            .pen_y = 0,
+            .row_height = 0,
         };
+        cache.clear();
+        return cache;
     }
 
-    pub fn deinit(self: *GlyphCache) void {
-        self.entries.deinit(self.allocator);
-        self.map.deinit(self.allocator);
-        self.allocator.free(self.clear_scratch_rgba);
-        rl.unloadTexture(self.atlas);
-        self.* = undefined;
+    pub fn deinit(cache: *GlyphCache, gpa: std.mem.Allocator) void {
+        rl.unloadTexture(cache.atlas);
+        gpa.free(cache.entries);
+        gpa.free(cache.slots);
+        gpa.free(cache.upload_rgba);
+        cache.* = undefined;
     }
 
-    pub fn clear(self: *GlyphCache) void {
-        self.entries.clearRetainingCapacity();
-        self.map.clearRetainingCapacity();
-
-        self.pen_x = 0;
-        self.pen_y = 0;
-        self.row_h = 0;
-
-        @memset(self.clear_scratch_rgba, 0);
-        rl.updateTexture(self.atlas, self.clear_scratch_rgba.ptr);
+    pub fn clear(cache: *GlyphCache) void {
+        cache.entry_count = 0;
+        @memset(cache.slots, 0);
+        cache.pen_x = 0;
+        cache.pen_y = 0;
+        cache.row_height = 0;
     }
 
-    pub fn lookup(self: *GlyphCache, key: GlyphKey) ?*const GlyphEntry {
-        const idx = self.map.get(hashKey(key)) orelse return null;
-        return &self.entries.items[idx];
+    fn slot_first(cache: *const GlyphCache, key: GlyphKey) usize {
+        assert(std.math.isPowerOfTwo(cache.slots.len));
+        return @intCast(key.hash() & (cache.slots.len - 1));
     }
+
+    pub fn lookup(cache: *const GlyphCache, key: GlyphKey) ?*const GlyphEntry {
+        var slot = cache.slot_first(key);
+        var probes: usize = 0;
+        while (probes < cache.slots.len) : (probes += 1) {
+            const entry_number = cache.slots[slot];
+            if (entry_number == 0) return null;
+            const entry = &cache.entries[entry_number - 1];
+            if (std.meta.eql(entry.key, key)) return entry;
+            slot = (slot + 1) & (cache.slots.len - 1);
+        }
+        return null;
+    }
+
+    pub const InsertError = error{ AtlasFull, TableFull };
 
     pub fn insert(
-        self: *GlyphCache,
+        cache: *GlyphCache,
         key: GlyphKey,
-        alpha_bitmap: []const u8,
-        bmp_w: i32,
-        bmp_h: i32,
+        alpha: []const u8,
+        width_px: i32,
+        height_px: i32,
         bearing_x: i32,
         bearing_y: i32,
-        advance_x_26_6: i32,
-    ) !*const GlyphEntry {
-        var rect_x: i32 = 0;
-        var rect_y: i32 = 0;
-        var rect_w: i32 = bmp_w;
-        var rect_h: i32 = bmp_h;
+    ) InsertError!*const GlyphEntry {
+        assert(cache.lookup(key) == null);
+        assert(width_px >= 0 and width_px <= glyph_side_max_px);
+        assert(height_px >= 0 and height_px <= glyph_side_max_px);
+        assert(alpha.len == @as(usize, @intCast(width_px * height_px)));
+        if (cache.entry_count == cache.entries.len) return error.TableFull;
 
-        if ((bmp_w == 0) != (bmp_h == 0)) return error.InvalidGlyphBitmap;
-        if (bmp_w < 0 or bmp_h < 0) return error.InvalidGlyphBitmap;
-
-        if (bmp_w > 0 and bmp_h > 0) {
-            const px_count_i64 = @as(i64, bmp_w) * @as(i64, bmp_h);
-            if (px_count_i64 <= 0) return error.InvalidGlyphBitmap;
-
-            const expected: usize = @intCast(px_count_i64);
-            if (alpha_bitmap.len != expected) return error.InvalidGlyphBitmapBuffer;
-            const src_alpha = alpha_bitmap[0..expected];
-
-            const rect = try self.allocRect(bmp_w, bmp_h);
-            rect_x = rect.x;
-            rect_y = rect.y;
-            rect_w = rect.w;
-            rect_h = rect.h;
-
-            if (rect_w != bmp_w or rect_h != bmp_h) return error.InvalidAtlasRect;
-            if (rect_x < 0 or rect_y < 0) return error.InvalidAtlasRect;
-            if (rect_x + rect_w > self.atlas_w or rect_y + rect_h > self.atlas_h) return error.InvalidAtlasRect;
-
-            var rgba = try self.allocator.alloc(u8, expected * 4);
-            defer self.allocator.free(rgba);
-
-            for (src_alpha, 0..) |a, i| {
-                const base = i * 4;
-                rgba[base + 0] = 255;
-                rgba[base + 1] = 255;
-                rgba[base + 2] = 255;
-                rgba[base + 3] = a;
-            }
-
-            rl.updateTextureRec(
-                self.atlas,
-                .{
-                    .x = @floatFromInt(rect_x),
-                    .y = @floatFromInt(rect_y),
-                    .width = @floatFromInt(rect_w),
-                    .height = @floatFromInt(rect_h),
-                },
-                rgba.ptr,
+        var x: i32 = 0;
+        var y: i32 = 0;
+        if (width_px > 0 and height_px > 0) {
+            const origin = try cache.cell_allocate(
+                width_px + 2 * gutter_px,
+                height_px + 2 * gutter_px,
             );
+            cache.upload(origin, alpha, width_px, height_px);
+            x = origin[0] + gutter_px;
+            y = origin[1] + gutter_px;
         }
 
-        const entry = GlyphEntry{
+        const entry = &cache.entries[cache.entry_count];
+        entry.* = .{
             .key = key,
-            .x = rect_x,
-            .y = rect_y,
-            .w = rect_w,
-            .h = rect_h,
+            .x = x,
+            .y = y,
+            .w = width_px,
+            .h = height_px,
             .bearing_x = bearing_x,
             .bearing_y = bearing_y,
-            .advance_x_26_6 = advance_x_26_6,
         };
-
-        try self.entries.append(self.allocator, entry);
-        const idx = self.entries.items.len - 1;
-        try self.map.put(self.allocator, hashKey(key), idx);
-        return &self.entries.items[idx];
+        cache.entry_count += 1;
+        var slot = cache.slot_first(key);
+        while (cache.slots[slot] != 0) slot = (slot + 1) & (cache.slots.len - 1);
+        cache.slots[slot] = cache.entry_count;
+        return entry;
     }
 
-    fn allocRect(self: *GlyphCache, w: i32, h: i32) !Rect {
-        if (w <= 0 or h <= 0) return error.InvalidGlyphBitmap;
-
-        if (self.pen_x + w + pad > self.atlas_w) {
-            self.pen_x = 0;
-            self.pen_y += self.row_h + pad;
-            self.row_h = 0;
+    fn cell_allocate(cache: *GlyphCache, width_px: i32, height_px: i32) error{AtlasFull}![2]i32 {
+        assert(width_px > 0 and height_px > 0);
+        if (cache.pen_x + width_px > cache.atlas_width_px) {
+            cache.pen_x = 0;
+            cache.pen_y += cache.row_height;
+            cache.row_height = 0;
         }
-
-        if (self.pen_y + h + pad > self.atlas_h) {
-            return error.AtlasFull;
-        }
-
-        const out: Rect = .{ .x = self.pen_x, .y = self.pen_y, .w = w, .h = h };
-
-        self.pen_x += w + pad;
-        if (h > self.row_h) self.row_h = h;
-
-        return out;
+        if (cache.pen_y + height_px > cache.atlas_height_px) return error.AtlasFull;
+        const origin: [2]i32 = .{ cache.pen_x, cache.pen_y };
+        cache.pen_x += width_px;
+        cache.row_height = @max(cache.row_height, height_px);
+        return origin;
     }
 
-    fn hashKey(key: GlyphKey) u64 {
-        return (@as(u64, key.glyph_id) << 32) | @as(u64, key.pixel_size);
+    fn upload(
+        cache: *GlyphCache,
+        origin: [2]i32,
+        alpha: []const u8,
+        width_px: i32,
+        height_px: i32,
+    ) void {
+        const upload_width: usize = @intCast(width_px + 2 * gutter_px);
+        const upload_height: usize = @intCast(height_px + 2 * gutter_px);
+        const rgba = cache.upload_rgba[0 .. upload_width * upload_height * 4];
+        @memset(rgba, 0);
+        const columns: usize = @intCast(width_px);
+        for (0..@as(usize, @intCast(height_px))) |row| {
+            for (alpha[row * columns ..][0..columns], 0..) |value, column| {
+                const pixel = ((row + gutter_px) * upload_width + column + gutter_px) * 4;
+                rgba[pixel..][0..4].* = .{ 255, 255, 255, value };
+            }
+        }
+        rl.updateTextureRec(cache.atlas, .{
+            .x = @floatFromInt(origin[0]),
+            .y = @floatFromInt(origin[1]),
+            .width = @floatFromInt(upload_width),
+            .height = @floatFromInt(upload_height),
+        }, rgba.ptr);
     }
 };

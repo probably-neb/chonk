@@ -1,30 +1,21 @@
+const std = @import("std");
 pub const FontSystem = @import("font_system.zig").FontSystem;
 pub const glyph_cache = @import("glyph_cache.zig");
-const rl = @import("raylib");
 
 pub var font_system: FontSystem = undefined;
 
-pub fn init(alloc: @import("std").mem.Allocator) !void {
-    font_system = try FontSystem.init(alloc, 32, 2048, 2048);
+pub fn init(gpa: std.mem.Allocator) !void {
+    font_system = try FontSystem.init(gpa, 32, 2048, 4096);
 }
 
-pub fn clay_measure_text(text_value: []const u8, ctx: *@import("clay").TextElementConfig, user_data: void) @import("clay").Dimensions {
-    _ = user_data;
-    const measured = font_system.measureText(
-        text_value,
-        @floatFromInt(ctx.font_size),
-        @floatFromInt(ctx.letter_spacing),
-    );
-    return .{
-        .w = measured.x,
-        .h = measured.y,
-    };
+pub fn deinit(gpa: std.mem.Allocator) void {
+    font_system.deinit(gpa);
 }
 
-pub fn measure_text(text_value: []const u8, font_size: f32, letter_spacing: f32) rl.Vector2 {
-    return font_system.measureText(
-        text_value,
-        font_size,
-        letter_spacing,
-    );
+pub fn measure(text: []const u8, font_size_px: f32, spacing_px: f32) [2]f32 {
+    return font_system.measure_text(text, font_size_px, spacing_px);
+}
+
+test {
+    _ = @import("font_system.zig");
 }

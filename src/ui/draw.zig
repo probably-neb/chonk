@@ -1,198 +1,128 @@
-const clay = @import("clay");
-const rl = @import("raylib");
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const ui = @import("ui.zig");
-const ClayCustom = ui.ClayCustom;
-
+const assert = std.debug.assert;
+const rl = @import("raylib");
 const text = @import("text");
+const ui = @import("ui.zig");
+const treemap = @import("treemap.zig");
+const rl_color = treemap.rl_color;
 
-const frame_arena = @import("bin").frame_arena_alloc;
+const Scissor = struct {
+    screen: ui.Rect,
+    current: ?ui.Rect = null,
 
-pub fn draw() !void {
-    const ui_draw_commands = clay.endLayout();
+    fn set(scissor: *Scissor, rect: ui.Rect) void {
+        const wanted: ?ui.Rect = if (std.meta.eql(rect, scissor.screen)) null else rect;
+        if (std.meta.eql(wanted, scissor.current)) return;
+        if (scissor.current != null) rl.endScissorMode();
+        if (wanted) |r| rl.beginScissorMode(r.x, r.y, r.w, r.h);
+        scissor.current = wanted;
+    }
 
-    for (ui_draw_commands) |render_command| {
-        const bounding_box = render_command.bounding_box;
-        const rec: rl.Rectangle = .{
-            .x = bounding_box.x,
-            .y = bounding_box.y,
-            .width = bounding_box.width,
-            .height = bounding_box.height,
-        };
-        switch (render_command.command_type) {
-            .none => {},
-            .text => {
-                const config = render_command.render_data.text;
-                const render_text = config.string_contents.chars[0..@abs(config.string_contents.length)];
+    fn end(scissor: *Scissor) void {
+        if (scissor.current != null) rl.endScissorMode();
+        scissor.current = null;
+    }
+};
 
-                text.font_system.drawText(
-                    render_text,
-                    .{ .x = bounding_box.x, .y = bounding_box.y },
-                    @floatFromInt(config.font_size),
-                    @floatFromInt(config.letter_spacing),
-                    rl_color_from_arr(config.text_color),
-                );
-            },
-            .rectangle => {
-                const config = render_command.render_data.rectangle;
-                if (config.corner_radius.top_left > 0) {
-                    const radius = (config.corner_radius.top_left * 2) / @max(bounding_box.width, bounding_box.height);
-                    rl.drawRectangleRounded(
-                        rec,
-                        radius,
-                        8,
-                        rl_color_from_arr(config.background_color),
-                    );
-                } else {
-                    rl.drawRectangleRec(
-                        rec,
-                        rl_color_from_arr(config.background_color),
-                    );
-                }
-            },
-            .border => {
-                const config = render_command.render_data.border;
-                // Left border
-                if (config.width.left > 0) {
-                    rl.drawRectangle(
-                        @intFromFloat(@round(bounding_box.x)),
-                        @intFromFloat(@round(bounding_box.y + config.corner_radius.top_left)),
-                        @intCast(config.width.left),
-                        @intFromFloat(@round(bounding_box.height - config.corner_radius.top_left - config.corner_radius.bottom_left)),
-                        rl_color_from_arr(config.color),
-                    );
-                }
-                // Right border
-                if (config.width.right > 0) {
-                    rl.drawRectangle(
-                        @intFromFloat(@round(bounding_box.x + bounding_box.width - @as(f32, @floatFromInt(config.width.right)))),
-                        @intFromFloat(@round(bounding_box.y + config.corner_radius.top_right)),
-                        @intCast(config.width.right),
-                        @intFromFloat(@round(bounding_box.height - config.corner_radius.top_right - config.corner_radius.bottom_right)),
-                        rl_color_from_arr(config.color),
-                    );
-                }
-                // Top border
-                if (config.width.top > 0) {
-                    rl.drawRectangle(
-                        @intFromFloat(@round(bounding_box.x + config.corner_radius.top_left)),
-                        @intFromFloat(@round(bounding_box.y)),
-                        @intFromFloat(@round(bounding_box.width - config.corner_radius.top_left - config.corner_radius.top_right)),
-                        @intCast(config.width.top),
-                        rl_color_from_arr(config.color),
-                    );
-                }
-                // Bottom border
-                if (config.width.bottom > 0) {
-                    rl.drawRectangle(
-                        @intFromFloat(@round(bounding_box.x + config.corner_radius.bottom_left)),
-                        @intFromFloat(@round(bounding_box.y + bounding_box.height - @as(f32, @floatFromInt(config.width.bottom)))),
-                        @intFromFloat(@round(bounding_box.width - config.corner_radius.bottom_left - config.corner_radius.bottom_right)),
-                        @intCast(config.width.bottom),
-                        rl_color_from_arr(config.color),
-                    );
-                }
-                // Corner rings
-                if (config.corner_radius.top_left > 0) {
-                    rl.drawRing(
-                        .{
-                            .x = @round(bounding_box.x + config.corner_radius.top_left),
-                            .y = @round(bounding_box.y + config.corner_radius.top_left),
-                        },
-                        @round(config.corner_radius.top_left - @as(f32, @floatFromInt(config.width.top))),
-                        config.corner_radius.top_left,
-                        180,
-                        270,
-                        10,
-                        rl_color_from_arr(config.color),
-                    );
-                }
-                if (config.corner_radius.top_right > 0) {
-                    rl.drawRing(
-                        .{
-                            .x = @round(bounding_box.x + bounding_box.width - config.corner_radius.top_right),
-                            .y = @round(bounding_box.y + config.corner_radius.top_right),
-                        },
-                        @round(config.corner_radius.top_right - @as(f32, @floatFromInt(config.width.top))),
-                        config.corner_radius.top_right,
-                        270,
-                        360,
-                        10,
-                        rl_color_from_arr(config.color),
-                    );
-                }
-                if (config.corner_radius.bottom_left > 0) {
-                    rl.drawRing(
-                        .{
-                            .x = @round(bounding_box.x + config.corner_radius.bottom_left),
-                            .y = @round(bounding_box.y + bounding_box.height - config.corner_radius.bottom_left),
-                        },
-                        @round(config.corner_radius.bottom_left - @as(f32, @floatFromInt(config.width.top))),
-                        config.corner_radius.bottom_left,
-                        90,
-                        180,
-                        10,
-                        rl_color_from_arr(config.color),
-                    );
-                }
-                if (config.corner_radius.bottom_right > 0) {
-                    rl.drawRing(
-                        .{
-                            .x = @round(bounding_box.x + bounding_box.width - config.corner_radius.bottom_right),
-                            .y = @round(bounding_box.y + bounding_box.height - config.corner_radius.bottom_right),
-                        },
-                        @round(config.corner_radius.bottom_right - @as(f32, @floatFromInt(config.width.bottom))),
-                        config.corner_radius.bottom_right,
-                        0.1,
-                        90,
-                        10,
-                        rl_color_from_arr(config.color),
-                    );
-                }
-            },
-            .scissor_start => {
-                rl.beginScissorMode(
-                    @intFromFloat(bounding_box.x),
-                    @intFromFloat(bounding_box.y),
-                    @intFromFloat(bounding_box.width),
-                    @intFromFloat(bounding_box.height),
-                );
-            },
-            .scissor_end => {
-                rl.endScissorMode();
-            },
-            .image => unreachable,
-            .custom => {
-                const config = render_command.render_data.custom;
-                const data: *ClayCustom = @ptrCast(@alignCast(config.custom_data));
-                switch (data.*) {
-                    .none => {},
-                    .squarified_treemap => |treemap_data| {
-                        const dir_entries = treemap_data.dir_entries;
-                        const rect: rl.Rectangle = .{
-                            .x = bounding_box.x,
-                            .y = bounding_box.y,
-                            .width = bounding_box.width,
-                            .height = bounding_box.height,
-                        };
-                        @import("squarified-tree-map.zig").squarify(frame_arena, dir_entries, rect);
-                    },
-                }
-            },
+pub fn draw(root: *ui.Box) void {
+    assert(root.parent == null);
+    var scissor: Scissor = .{ .screen = root.rect };
+    defer scissor.end();
+    var node: ?*ui.Box = root;
+    while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
+        if (box.rect.intersect(box.clip_rect).is_empty()) continue;
+        scissor.set(box.clip_rect);
+        if (box.flags.draw_background) background_draw(box);
+        if (box.flags.draw_treemap) treemap.draw(box.treemap_sizes, box.treemap_names, box.rect);
+        if (box.flags.draw_border) border_draw(box);
+        if (box.flags.draw_text and box.display_string.len > 0) {
+            scissor.set(box.rect.intersect(box.clip_rect));
+            text_draw(box);
         }
     }
 }
 
-pub fn rl_color_to_arr(color: rl.Color) [4]f32 {
-    return .{ @floatFromInt(color.r), @floatFromInt(color.g), @floatFromInt(color.b), @floatFromInt(color.a) };
+fn rectangle(rect: ui.Rect) rl.Rectangle {
+    return .{
+        .x = @floatFromInt(rect.x),
+        .y = @floatFromInt(rect.y),
+        .width = @floatFromInt(rect.w),
+        .height = @floatFromInt(rect.h),
+    };
 }
 
-pub fn rl_color_from_arr(arr: [4]f32) rl.Color {
-    return .{
-        .r = @intFromFloat(arr[0]),
-        .g = @intFromFloat(arr[1]),
-        .b = @intFromFloat(arr[2]),
-        .a = @intFromFloat(arr[3]),
-    };
+fn roundness(box: *const ui.Box) f32 {
+    const side: f32 = @floatFromInt(@max(@min(box.rect.w, box.rect.h), 1));
+    return @min(1, box.corner_radius_px * 2 / side);
+}
+
+fn background_draw(box: *const ui.Box) void {
+    assert(box.flags.draw_background);
+    const color = if (box.flags.draw_hot_effects)
+        ui.Color.lerp(box.bg_color, box.hot_bg_color, box.hot_t)
+    else
+        box.bg_color;
+    if (color.a == 0) return;
+    if (box.corner_radius_px > 0) {
+        rl.drawRectangleRounded(rectangle(box.rect), roundness(box), 8, rl_color(color));
+    } else {
+        rl.drawRectangleRec(rectangle(box.rect), rl_color(color));
+    }
+}
+
+fn border_draw(box: *const ui.Box) void {
+    assert(box.flags.draw_border);
+    const width = box.border_width_px;
+    if (width <= 0 or box.border_color.a == 0) return;
+    const color = rl_color(box.border_color);
+    const flags = box.flags;
+    const all_sides = flags.draw_side_top and flags.draw_side_bottom and
+        flags.draw_side_left and flags.draw_side_right;
+    const rect = rectangle(box.rect);
+    if (all_sides and box.corner_radius_px > 0) {
+        rl.drawRectangleRoundedLinesEx(rect, roundness(box), 8, width, color);
+        return;
+    }
+    if (flags.draw_side_top) rl.drawRectangleRec(.{
+        .x = rect.x,
+        .y = rect.y,
+        .width = rect.width,
+        .height = width,
+    }, color);
+    if (flags.draw_side_bottom) rl.drawRectangleRec(.{
+        .x = rect.x,
+        .y = rect.y + rect.height - width,
+        .width = rect.width,
+        .height = width,
+    }, color);
+    if (flags.draw_side_left) rl.drawRectangleRec(.{
+        .x = rect.x,
+        .y = rect.y,
+        .width = width,
+        .height = rect.height,
+    }, color);
+    if (flags.draw_side_right) rl.drawRectangleRec(.{
+        .x = rect.x + rect.width - width,
+        .y = rect.y,
+        .width = width,
+        .height = rect.height,
+    }, color);
+}
+
+fn text_draw(box: *const ui.Box) void {
+    assert(box.display_string.len > 0);
+    const padding_x = box.padding_px[0];
+    const x_start = @as(f32, @floatFromInt(box.rect.x)) + padding_x;
+    const width_available = @as(f32, @floatFromInt(box.rect.w)) - padding_x * 2;
+    const free_x = @max(width_available - box.text_size_px[0], 0);
+    const x = x_start + free_x * box.text_align.factor();
+    const free_y = @as(f32, @floatFromInt(box.rect.h)) - box.text_size_px[1];
+    const y = @as(f32, @floatFromInt(box.rect.y)) + free_y / 2;
+    text.font_system.draw_text(
+        box.display_string,
+        .{ .x = @round(x), .y = @round(y) },
+        box.font_size_px,
+        box.text_spacing_px,
+        rl_color(box.fg_color),
+    );
 }

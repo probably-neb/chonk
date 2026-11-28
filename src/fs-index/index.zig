@@ -349,7 +349,11 @@ fn worker_scan_directory(index: *Index, worker: *Worker, row: u32) void {
 
     while (true) {
         if (index.cancelled.load(.acquire)) break;
-        const rc = linux.getdents64(fd, &worker.getdents_buffer, @intCast(worker.getdents_buffer.len));
+        const rc = linux.getdents64(
+            fd,
+            &worker.getdents_buffer,
+            @intCast(worker.getdents_buffer.len),
+        );
         if (linux.errno(rc) != .SUCCESS) {
             index.flag_set(row, Flag.open_failed);
             break;
@@ -556,7 +560,14 @@ fn hardlink_first(index: *Index, key: u64) bool {
     var probe: u32 = 0;
     while (probe < hardlink_probe_max) : (probe += 1) {
         const slot_pointer = &index.hardlink_keys[slot];
-        const previous = @cmpxchgStrong(u64, slot_pointer, hardlink_slot_empty, key, .monotonic, .monotonic);
+        const previous = @cmpxchgStrong(
+            u64,
+            slot_pointer,
+            hardlink_slot_empty,
+            key,
+            .monotonic,
+            .monotonic,
+        );
         if (previous == null) return true;
         if (previous.? == key) return false;
         slot = (slot + 1) & mask;
@@ -654,7 +665,9 @@ fn test_reference_totals(dir: std.Io.Dir) !Totals {
     defer seen.deinit(testing.allocator);
 
     var root_stat: linux.Statx = undefined;
-    try testing.expect(linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, statx_mask, &root_stat) == 0);
+    try testing.expect(
+        linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, statx_mask, &root_stat) == 0,
+    );
     var totals: Totals = .{ .size_blocks = root_stat.blocks };
 
     var walker = try dir.walk(testing.allocator);
