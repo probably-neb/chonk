@@ -1,34 +1,3 @@
-//! Disk usage index: one row per directory, holding exact subtree totals.
-//!
-//! Why directories only: a disk usage view needs exact subtree totals plus the
-//! names of whatever is on screen. Totals aggregate into directory rows, while
-//! file names and per-file sizes are re-read from the filesystem when a
-//! directory is shown, which takes about a millisecond for a typical
-//! directory. On a 3.85M entry home directory this keeps the index at 414k
-//! rows, about a tenth of the entries, and the filesystem itself serves as the
-//! name store without spilling anything to disk.
-//!
-//! Throughput model, measured on ext4, bcachefs and tmpfs: the floor is one
-//! `getdents64` per directory plus one `statx` per entry. With a warm cache
-//! this is CPU bound and scales with physical cores. With a cold cache it is
-//! bound by storage latency times requests in flight, so the worker count
-//! exceeds the core count. `statx` through io_uring always runs on a kernel
-//! worker thread (`REQ_F_FORCE_ASYNC`), and measured no faster, so workers make
-//! plain blocking syscalls.
-//!
-//! Scheduling: rows double as the work queue. Workers claim the next row with
-//! one atomic increment and wait for it to be queued, so there are no task
-//! allocations, locks or descriptor leases. Each directory is opened with
-//! `openat2` from the root descriptor using a path rebuilt from parent links.
-//! Worker threads are spawned once at init. Between scans they sleep on a
-//! futex; during a scan an idle worker polls, since a queued row is usually
-//! microseconds away and a futex handoff per row would cost more than it saves.
-//!
-//! Aggregation: a row is complete once it and every child row are complete.
-//! `pending` counts the row itself while it enumerates, plus each incomplete
-//! child. The row that completes last adds its totals into its parent exactly
-//! once, walking upward in a bounded loop.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -36,7 +5,6 @@ const assert = std.debug.assert;
 
 const Index = @This();
 
-// Rows, as parallel arrays indexed by row. Row 0 is the root.
 parent: []u32,
 first_child: []u32,
 next_sibling: []u32,
@@ -50,23 +18,16 @@ size_blocks: []u64,
 entry_count: []u64,
 
 names: []u8,
-hardlink_inodes: []u64,
+hardlink_keys: []u64,
 
 row_count: std.atomic.Value(u32),
 row_cursor: std.atomic.Value(u32),
 name_bytes_used: std.atomic.Value(u32),
 cancelled: std.atomic.Value(bool),
 
-/// Entries scanned so far, for progress display. Updated once per directory.
 entries_scanned: std.atomic.Value(u64),
-/// Rows that could not be stored because the row or name budget was exhausted.
-/// Their subtrees are missing from the totals.
 rows_dropped: std.atomic.Value(u32),
-/// Entries whose metadata could not be read, or directories that could not be
-/// opened. Never fatal.
 error_count: std.atomic.Value(u32),
-/// Set when the hard link table filled and some hard links were counted more
-/// than once.
 hardlinks_overflowed: std.atomic.Value(bool),
 
 root_fd: i32,
@@ -75,17 +36,13 @@ root_path_buffer: [path_bytes_max]u8,
 root_path_length: u32,
 worker_count: u32,
 workers: [worker_count_max]std.Thread,
-/// Incremented to start a scan, or to stop the workers once `stopping` is set.
-/// Workers sleep on it between scans.
 scan_generation: std.atomic.Value(u32),
-/// Workers still running the current scan. `scan_wait` sleeps on it.
 workers_busy: std.atomic.Value(u32),
 stopping: std.atomic.Value(bool),
 
 pub const Options = struct {
     row_count_max: u32,
     name_bytes_max: u32,
-    /// Must be a power of two.
     hardlink_slot_count: u32,
     worker_count: u32,
 };
@@ -101,41 +58,30 @@ pub const Flag = struct {
 };
 
 pub const row_none: u32 = std.math.maxInt(u32);
-/// Longest name a row can store. Linux filesystems cap names at 255 bytes, but
-/// a few (ntfs3, vfat with utf8) can return longer UTF-8 names; directories
-/// with such names are dropped and flagged, files are counted normally.
 pub const name_length_max = std.math.maxInt(u8);
 pub const worker_count_max = 64;
 const path_bytes_max = std.fs.max_path_bytes;
-/// A path of `path_bytes_max` bytes holds at most this many components.
 const depth_max = path_bytes_max / 2;
-/// Rows exist one level below the deepest openable directory: a directory at
-/// `depth_max` is enumerated, and its subdirectories get rows that fail to open.
 const row_depth_max = depth_max + 1;
 const getdents_buffer_size = 64 * 1024;
 const hardlink_probe_max = 32;
+const hardlink_slot_empty: u64 = 0;
+const pending_enumerating: u32 = 1;
 const worker_stack_size = 256 * 1024;
 
 const statx_mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_INO |
     linux.STATX_SIZE | linux.STATX_BLOCKS | statx_mount_id;
-/// Never follow symlinks, and never trigger an automount just by looking.
 const statx_flags = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
-/// `STATX_MNT_ID`, missing from the Zig standard library.
 const statx_mount_id = 0x1000;
 
 comptime {
     assert(std.math.isPowerOfTwo(getdents_buffer_size));
     assert(depth_max * 2 <= path_bytes_max);
-    // A worker's stack must hold its getdents and path buffers.
     assert(@sizeOf(Worker) < worker_stack_size / 2);
 }
 
-/// Allocates every buffer and spawns the worker threads. Workers keep a pointer
-/// to `index`, so it must not move until `deinit`.
 pub fn init(index: *Index, gpa: std.mem.Allocator, options: Options) !void {
     assert(options.row_count_max > 0);
-    // Workers reserve before checking, so the row and name counters can pass
-    // their budgets by one reservation per worker; keep that clear of overflow.
     assert(options.row_count_max <= row_none - worker_count_max);
     assert(options.name_bytes_max <= std.math.maxInt(u32) - worker_count_max * name_length_max);
     assert(std.math.isPowerOfTwo(options.hardlink_slot_count));
@@ -156,7 +102,7 @@ pub fn init(index: *Index, gpa: std.mem.Allocator, options: Options) !void {
         .size_blocks = try gpa.alloc(u64, rows),
         .entry_count = try gpa.alloc(u64, rows),
         .names = try gpa.alloc(u8, options.name_bytes_max),
-        .hardlink_inodes = try gpa.alloc(u64, options.hardlink_slot_count),
+        .hardlink_keys = try gpa.alloc(u64, options.hardlink_slot_count),
         .row_count = .init(0),
         .row_cursor = .init(0),
         .name_bytes_used = .init(0),
@@ -204,12 +150,10 @@ pub fn deinit(index: *Index, gpa: std.mem.Allocator) void {
     gpa.free(index.size_blocks);
     gpa.free(index.entry_count);
     gpa.free(index.names);
-    gpa.free(index.hardlink_inodes);
+    gpa.free(index.hardlink_keys);
     index.* = undefined;
 }
 
-/// Starts scanning `path` on the worker threads. Rows become readable as
-/// they are queued; totals of a row are final once its state is `complete`.
 pub fn scan_start(index: *Index, path: []const u8) !void {
     assert(index.root_fd == -1);
     assert(path.len > 0);
@@ -229,7 +173,6 @@ pub fn scan_start(index: *Index, path: []const u8) !void {
         _ = linux.close(fd);
         return if (stat_failed) error.RootStatFailed else error.MountIdUnsupported;
     }
-    // From here the descriptor belongs to the index and `scan_wait` closes it.
     index.root_fd = fd;
     index.root_mount_id = statx_mount_id_get(&stat);
     index.row_write(0, .{
@@ -242,12 +185,10 @@ pub fn scan_start(index: *Index, path: []const u8) !void {
 
     assert(index.workers_busy.load(.acquire) == 0);
     index.workers_busy.store(index.worker_count, .release);
-    // Release publishes the reset and the root row to every worker.
     _ = index.scan_generation.fetchAdd(1, .release);
     std.Thread.Futex.wake(&index.scan_generation, worker_count_max);
 }
 
-/// Waits for the scan to finish or for cancellation to take effect.
 pub fn scan_wait(index: *Index) void {
     assert(index.root_fd != -1);
     while (true) {
@@ -274,22 +215,18 @@ pub fn row_name(index: *const Index, row: u32) []const u8 {
     return index.names[index.name_offset[row]..][0..index.name_length[row]];
 }
 
-/// Children are a singly linked list, newest first, readable while the row is
-/// still being enumerated.
 pub fn row_first_child(index: *const Index, row: u32) u32 {
     assert(row < index.row_count_used());
     return @atomicLoad(u32, &index.first_child[row], .acquire);
 }
 
-/// Rows in use. The row counter can pass the row budget by up to one per
-/// worker, since workers reserve before checking.
 pub fn row_count_used(index: *const Index) u32 {
     return @min(index.row_count.load(.acquire), @as(u32, @intCast(index.state.len)));
 }
 
 fn reset(index: *Index) void {
     @memset(index.state[0..index.row_count_used()], @intFromEnum(State.free));
-    @memset(index.hardlink_inodes, 0);
+    @memset(index.hardlink_keys, 0);
     index.row_count.store(0, .release);
     index.row_cursor.store(0, .release);
     index.name_bytes_used.store(0, .release);
@@ -300,7 +237,6 @@ fn reset(index: *Index) void {
     index.hardlinks_overflowed.store(false, .release);
 }
 
-/// Stops and joins the first `count` workers. Only called between scans.
 fn workers_stop(index: *Index, count: u32) void {
     assert(count <= index.worker_count);
     assert(index.workers_busy.load(.acquire) == 0);
@@ -310,9 +246,6 @@ fn workers_stop(index: *Index, count: u32) void {
     for (index.workers[0..count]) |worker| worker.join();
 }
 
-/// A directory's own inode adds its allocated blocks to the totals, but not
-/// its apparent size: `st_size` of a directory is filesystem bookkeeping, not
-/// data, and `du --apparent-size` counts it as zero too.
 const RowInit = struct {
     parent: u32,
     name_offset: u32,
@@ -320,8 +253,6 @@ const RowInit = struct {
     size_blocks: u64,
 };
 
-/// Fills a reserved row and publishes it as queued. Release ordering makes
-/// every field visible to the worker that claims the row.
 fn row_write(index: *Index, row: u32, init_values: RowInit) void {
     assert(row < index.state.len);
     assert(@atomicLoad(u8, &index.state[row], .acquire) == @intFromEnum(State.free));
@@ -332,7 +263,7 @@ fn row_write(index: *Index, row: u32, init_values: RowInit) void {
     index.name_offset[row] = init_values.name_offset;
     index.name_length[row] = init_values.name_length;
     index.flags[row] = 0;
-    index.pending[row] = 1; // The row's own enumeration.
+    index.pending[row] = pending_enumerating;
     index.size_bytes[row] = 0;
     index.size_blocks[row] = init_values.size_blocks;
     index.entry_count[row] = 0;
@@ -348,7 +279,6 @@ fn worker_main(index: *Index) void {
     var worker: Worker = undefined;
     var generation_seen: u32 = 0;
     while (true) {
-        // Sleep until the next scan, or until told to stop.
         while (true) {
             const generation = index.scan_generation.load(.acquire);
             if (generation != generation_seen) {
@@ -360,7 +290,6 @@ fn worker_main(index: *Index) void {
         if (index.stopping.load(.acquire)) return;
 
         index.worker_scan(&worker);
-        // Release makes this worker's row writes visible to `scan_wait`.
         if (index.workers_busy.fetchSub(1, .acq_rel) == 1) {
             std.Thread.Futex.wake(&index.workers_busy, 1);
         }
@@ -377,10 +306,6 @@ fn worker_scan(index: *Index, worker: *Worker) void {
     }
 }
 
-/// Waits until `row` is queued. Returns false when the scan completes or is
-/// cancelled first, meaning the row will never be queued. This is the one
-/// unbounded wait: it ends when the root completes, which every queued row
-/// eventually causes.
 fn worker_wait_queued(index: *Index, row: u32) bool {
     assert(row < index.state.len);
     var spins: u32 = 0;
@@ -399,8 +324,6 @@ fn worker_wait_queued(index: *Index, row: u32) bool {
     }
 }
 
-/// Totals of the entries directly inside one directory, kept in registers
-/// while it is enumerated and added to the row once.
 const Totals = struct {
     size_bytes: u64 = 0,
     size_blocks: u64 = 0,
@@ -419,8 +342,6 @@ fn worker_scan_directory(index: *Index, worker: *Worker, row: u32) void {
     defer _ = linux.close(fd);
 
     while (true) {
-        // Checked per batch so cancelling waits for at most one batch of statx
-        // calls, not a whole directory of millions of entries.
         if (index.cancelled.load(.acquire)) break;
         const rc = linux.getdents64(fd, &worker.getdents_buffer, worker.getdents_buffer.len);
         if (linux.E.init(rc) != .SUCCESS) {
@@ -448,13 +369,12 @@ fn worker_scan_entries(index: *Index, row: u32, fd: i32, buffer: []const u8, tot
         const rc = linux.statx(fd, name.ptr, statx_flags, statx_mask, &stat);
         switch (linux.E.init(rc)) {
             .SUCCESS => {},
-            .NOENT => continue, // Removed since getdents.
+            .NOENT => continue,
             else => {
                 index.flag_set(row, Flag.stat_failed);
                 continue;
             },
         }
-        // Mount points report the mounted root; that filesystem is not ours.
         if (statx_mount_id_get(&stat) != index.root_mount_id) continue;
 
         totals.entry_count += 1;
@@ -465,9 +385,10 @@ fn worker_scan_entries(index: *Index, row: u32, fd: i32, buffer: []const u8, tot
                 continue;
             }
             index.worker_add_child(row, name, &stat);
-        } else if (stat.nlink > 1 and !index.hardlink_first(hardlink_key(&stat))) {
-            // Another name of an inode already counted.
-        } else {
+            continue;
+        }
+        const counted_already = stat.nlink > 1 and !index.hardlink_first(hardlink_key(&stat));
+        if (!counted_already) {
             totals.size_bytes += stat.size;
             totals.size_blocks += stat.blocks;
         }
@@ -475,16 +396,10 @@ fn worker_scan_entries(index: *Index, row: u32, fd: i32, buffer: []const u8, tot
     assert(offset == buffer.len);
 }
 
-/// Reserves, fills and queues a row for a subdirectory. The parent's pending
-/// count is raised before the child is queued, so a child can never complete
-/// and decrement it first.
 fn worker_add_child(index: *Index, row: u32, name: []const u8, stat: *const linux.Statx) void {
     assert(name.len > 0);
     assert(name.len <= name_length_max);
 
-    // The name is reserved before the row, so a row that is reserved is
-    // always written and queued; a worker waiting on it is never stranded.
-    // Checking before adding keeps both counters from growing without bound.
     const name_length: u32 = @intCast(name.len);
     const name_bytes_used: u64 = index.name_bytes_used.load(.monotonic);
     const names_full = name_bytes_used + name_length > index.names.len;
@@ -505,14 +420,10 @@ fn worker_add_child(index: *Index, row: u32, name: []const u8, stat: *const linu
         .name_length = @intCast(name.len),
         .size_blocks = stat.blocks,
     });
-    // Only this worker writes the child list of `row`, so the head needs no
-    // compare-and-swap; the store publishes the fully written child.
     index.next_sibling[child] = index.first_child[row];
     @atomicStore(u32, &index.first_child[row], child, .release);
 }
 
-/// Subtrees that do not fit the budget are left out, and the parent is marked
-/// so totals can be shown as lower bounds.
 fn worker_drop_child(index: *Index, row: u32) void {
     assert(row < index.state.len);
     _ = @atomicRmw(u8, &index.flags[row], .Or, Flag.children_dropped, .monotonic);
@@ -532,14 +443,9 @@ fn worker_finish_directory_totals(index: *Index, row: u32, totals: Totals) void 
     _ = @atomicRmw(u64, &index.entry_count[row], .Add, totals.entry_count, .monotonic);
 }
 
-/// Releases one pending reference on `row`. The release that reaches zero
-/// marks the row complete and folds its totals into the parent, repeating up
-/// the tree. Acquire-release ordering on `pending` makes each child's totals
-/// visible to whichever thread completes the parent.
 fn row_complete_one(index: *Index, row_first: u32) void {
     var row = row_first;
     var depth: u32 = 0;
-    // The cascade visits a row at each depth from `row_first` up to the root.
     while (depth <= row_depth_max) : (depth += 1) {
         assert(row < index.state.len);
         const pending_before = @atomicRmw(u32, &index.pending[row], .Sub, 1, .acq_rel);
@@ -559,11 +465,9 @@ fn row_complete_one(index: *Index, row_first: u32) void {
         });
         row = parent;
     }
-    unreachable; // Deeper than any path can be.
+    unreachable;
 }
 
-/// Opens the directory of `row` relative to the root descriptor. Returns null,
-/// with the row flagged, when the path is too long or the open fails.
 fn worker_open_row(index: *Index, worker: *Worker, row: u32) ?i32 {
     assert(row < index.state.len);
     const path = index.row_path(row, .relative, &worker.path_buffer) orelse {
@@ -578,9 +482,6 @@ fn worker_open_row(index: *Index, worker: *Worker, row: u32) ?i32 {
 
 pub const PathBase = enum { relative, absolute };
 
-/// Writes the path of `row` into `buffer`, NUL terminated, either relative to
-/// the scan root or absolute. Returns null when it does not fit. The path is
-/// written back to front from parent links, so no stack of rows is needed.
 pub fn row_path(index: *const Index, row: u32, base: PathBase, buffer: []u8) ?[:0]u8 {
     assert(row < index.state.len);
     assert(buffer.len > 0);
@@ -591,11 +492,8 @@ pub fn row_path(index: *const Index, row: u32, base: PathBase, buffer: []u8) ?[:
         buffer[root.len] = 0;
         return buffer[0..root.len :0];
     }
-    // The root path without trailing separators, so "/" contributes nothing.
     const prefix = if (base == .absolute) std.mem.trimRight(u8, index.root_path(), "/") else "";
 
-    // Each component costs its name plus one separator. A relative path has
-    // no leading separator; an absolute path puts one after the prefix.
     var length: usize = prefix.len;
     var depth: u32 = 0;
     var cursor = row;
@@ -634,10 +532,6 @@ fn flag_set(index: *Index, row: u32, flag: u8) void {
     _ = index.error_count.fetchAdd(1, .monotonic);
 }
 
-/// Identifies an inode across the devices one mount can span (btrfs and
-/// bcachefs subvolumes reuse inode numbers). Device and inode are mixed into
-/// 64 bits; for a million hard-linked inodes the chance of any collision is
-/// below one in ten million, and a collision undercounts one file.
 fn hardlink_key(stat: *const linux.Statx) u64 {
     const device = (@as(u64, stat.dev_major) << 32) | stat.dev_minor;
     var key = stat.ino ^ (device *% 0x9E3779B97F4A7C15);
@@ -647,28 +541,24 @@ fn hardlink_key(stat: *const linux.Statx) u64 {
     return key;
 }
 
-/// Returns true the first time a key is seen, so each hard-linked inode is
-/// counted once. Lock free: slots go from zero to a key exactly once.
-fn hardlink_first(index: *Index, inode: u64) bool {
-    assert(std.math.isPowerOfTwo(index.hardlink_inodes.len));
-    if (inode == 0) return true; // Zero marks an empty slot.
+fn hardlink_first(index: *Index, key: u64) bool {
+    assert(std.math.isPowerOfTwo(index.hardlink_keys.len));
+    if (key == hardlink_slot_empty) return true;
 
-    const mask = index.hardlink_inodes.len - 1;
-    var slot: usize = @intCast((inode *% 0x9E3779B97F4A7C15) >> 32 & mask);
+    const mask = index.hardlink_keys.len - 1;
+    var slot: usize = @intCast((key *% 0x9E3779B97F4A7C15) >> 32 & mask);
     var probe: u32 = 0;
     while (probe < hardlink_probe_max) : (probe += 1) {
-        const slot_pointer = &index.hardlink_inodes[slot];
-        const previous = @cmpxchgStrong(u64, slot_pointer, 0, inode, .monotonic, .monotonic);
+        const slot_pointer = &index.hardlink_keys[slot];
+        const previous = @cmpxchgStrong(u64, slot_pointer, hardlink_slot_empty, key, .monotonic, .monotonic);
         if (previous == null) return true;
-        if (previous.? == inode) return false;
+        if (previous.? == key) return false;
         slot = (slot + 1) & mask;
     }
     index.hardlinks_overflowed.store(true, .monotonic);
     return true;
 }
 
-/// Resolution stays beneath the starting directory, never follows symlinks and
-/// never crosses into another mount, all enforced by the kernel during lookup.
 const resolve_contained = resolve_beneath | resolve_no_symlinks | resolve_no_xdev;
 const resolve_no_xdev = 0x01;
 const resolve_no_symlinks = 0x04;
@@ -698,14 +588,11 @@ fn open_directory(dir_fd: i32, path: [*:0]const u8, resolve: u64) !i32 {
         .NOTDIR => error.NotDir,
         .XDEV => error.CrossesMount,
         .NOSYS => error.Openat2Unsupported,
-        // ELOOP (a symlink swapped in mid-scan), EMFILE, ENOMEM, EIO, ESTALE:
-        // all mean this directory cannot be read right now.
         else => error.OpenFailed,
     };
 }
 
 fn statx_mount_id_get(stat: *const linux.Statx) u64 {
-    // `stx_mnt_id` follows `stx_dev_minor`; the Zig struct folds it into padding.
     return stat.__pad2[0];
 }
 
@@ -728,9 +615,6 @@ const test_options: Options = .{
     .worker_count = 4,
 };
 
-/// Builds a tree that exercises the walker: nested directories, an empty
-/// directory, a directory larger than one getdents buffer, a symlink (never
-/// followed) and a hard link (counted once).
 fn test_tree_create(dir: std.fs.Dir) !void {
     try dir.makePath("a/b/c");
     try dir.makePath("empty");
@@ -750,8 +634,6 @@ fn test_tree_create(dir: std.fs.Dir) !void {
     }
 }
 
-/// Independent reference: std's directory walker plus statx, with hard links
-/// deduplicated through a hash set.
 fn test_reference_totals(dir: std.fs.Dir) !Totals {
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(testing.allocator);
@@ -801,8 +683,8 @@ test "scan totals match an independent reference walk" {
         .size_blocks = index.size_blocks[0],
         .entry_count = index.entry_count[0],
     });
-    // Root, a, a/b, a/b/c, empty, wide.
-    try testing.expectEqual(@as(u32, 6), index.row_count_used());
+    const test_tree_directories = [_][]const u8{ ".", "a", "a/b", "a/b/c", "empty", "wide" };
+    try testing.expectEqual(test_tree_directories.len, index.row_count_used());
     try testing.expectEqual(reference.entry_count, index.entries_scanned.load(.acquire));
     try testing.expectEqual(@as(u32, 0), index.rows_dropped.load(.acquire));
     try testing.expectEqual(@as(u32, 0), index.error_count.load(.acquire));
@@ -819,7 +701,6 @@ test "scan rows form a tree whose totals add up" {
     var index: Index = undefined;
     try index.init(testing.allocator, test_options);
     defer index.deinit(testing.allocator);
-    // Scanning twice checks that reset leaves no state behind.
     try test_scan(&index, root);
     try test_scan(&index, root);
 
@@ -877,7 +758,6 @@ test "scan cancellation stops the workers" {
     index.scan_wait();
     try testing.expect(index.root_fd == -1);
 
-    // The same workers then run a full scan with nothing left over.
     try test_scan(&index, root);
     const reference = try test_reference_totals(temp.dir);
     try testing.expectEqual(reference.size_blocks, index.size_blocks[0]);
@@ -913,15 +793,12 @@ test "row paths rebuild relative and absolute paths from parent links" {
     const absolute = try std.fs.path.join(testing.allocator, &.{ root, "a/b/c" });
     defer testing.allocator.free(absolute);
     try testing.expectEqualStrings(absolute, index.row_path(c, .absolute, &buffer).?);
-    // Too small for "a/b/c" plus its terminator.
-    try testing.expectEqual(null, index.row_path(c, .relative, buffer[0..5]));
-    try testing.expectEqualStrings("a/b/c", index.row_path(c, .relative, buffer[0..6]).?);
+    const path_z_len = "a/b/c".len + 1;
+    try testing.expectEqual(null, index.row_path(c, .relative, buffer[0 .. path_z_len - 1]));
+    try testing.expectEqualStrings("a/b/c", index.row_path(c, .relative, buffer[0..path_z_len]).?);
 }
 
 test "scan of a chain deeper than any openable path completes" {
-    // 2049 one-byte components: the deepest openable directory is 2048 deep,
-    // its child is recorded but cannot be opened, and completion must still
-    // cascade from that row to the root.
     var temp = testing.tmpDir(.{ .iterate = true });
     defer temp.cleanup();
     var dir = try temp.dir.openDir(".", .{});

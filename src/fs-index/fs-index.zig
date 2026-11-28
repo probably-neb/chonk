@@ -1,11 +1,9 @@
-//! Filesystem indexing: the disk usage index, live directory listings, and
-//! the top level paths offered for scanning.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const Index = @import("index.zig");
 pub const Listing = @import("listing.zig");
+pub const stat_block_bytes = 512;
 
 test {
     _ = Index;

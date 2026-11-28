@@ -17,12 +17,12 @@ pub fn squarify(alloc: Allocator, dir_entries: []const DirEntry, rect: rl.Rectan
     {
         var sum_: f32 = 0;
         for (dir_entries) |d| {
-            sum_ += @floatFromInt(d.size_bytes);
+            sum_ += @floatFromInt(d.disk_usage_bytes);
         }
 
         const scale = (rect.width * rect.height) / sum_;
         for (dir_entries, weights) |d, *w| {
-            w.* = scale * @as(f32, @floatFromInt(d.size_bytes));
+            w.* = scale * @as(f32, @floatFromInt(d.disk_usage_bytes));
         }
     }
     const colors = generate_palette(alloc, weights, .{ .sample = .verdis }) catch unreachable;

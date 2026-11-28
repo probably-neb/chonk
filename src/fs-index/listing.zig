@@ -1,11 +1,3 @@
-//! Live listing of the files directly inside one directory.
-//!
-//! The index stores directories only, so the files of the directory on screen
-//! are read here on demand: one getdents64 pass plus one statx per file, about
-//! a millisecond for a typical directory. Capacity is fixed at init. Files past
-//! capacity are not dropped from the totals: their count and sizes accumulate
-//! into `rest`, so what is shown always adds up to the directory's real size.
-
 const std = @import("std");
 const linux = std.os.linux;
 const assert = std.debug.assert;
@@ -41,7 +33,6 @@ pub const Status = enum(u8) { empty, complete, open_failed, read_failed };
 const getdents_buffer_size = 64 * 1024;
 const statx_flags = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
 const statx_mask = linux.STATX_TYPE | linux.STATX_SIZE | linux.STATX_BLOCKS | statx_mount_id;
-/// `STATX_MNT_ID`, missing from the Zig standard library.
 const statx_mount_id = 0x1000;
 
 pub const Options = struct {
@@ -70,8 +61,6 @@ pub fn deinit(listing: *Listing, gpa: std.mem.Allocator) void {
     listing.* = undefined;
 }
 
-/// Replaces the listing with the files directly inside `path`. Directories are
-/// skipped (the index holds them), as are entries on other mounts.
 pub fn read(listing: *Listing, path: [*:0]const u8) void {
     listing.entry_count = 0;
     listing.name_bytes_used = 0;
@@ -137,7 +126,6 @@ fn read_entry_add(listing: *Listing, name: []const u8, stat: *const linux.Statx)
     assert(name.len > 0);
     const entries_full = listing.entry_count == listing.entries.len;
     const names_full = listing.name_bytes_used + name.len > listing.names.len;
-    // A few filesystems (ntfs3, vfat with utf8) return names past 255 bytes.
     const name_too_long = name.len > std.math.maxInt(u8);
     if (entries_full or names_full or name_too_long) {
         listing.rest.count += 1;

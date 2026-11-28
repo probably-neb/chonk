@@ -1,12 +1,3 @@
-//! Times full scans of one directory tree with the production index.
-//!
-//! Usage: bench-fs-index <absolute path> [runs] [workers]
-//!
-//! Prints one line per run plus the root totals, so totals can be checked
-//! against `du -sx --block-size=512` and runs compared against the primitive
-//! floor. Set COLD=1 to drop the page, dentry and inode caches before every
-//! run, which needs passwordless sudo and slows the whole host.
-
 const std = @import("std");
 const Index = @import("fs-index").Index;
 

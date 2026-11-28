@@ -1,27 +1,3 @@
-//! The physical floor for a VFS disk usage scan of one tree.
-//!
-//! Usage: bench-floor <absolute path> <runs> <modes,csv> <threads,csv>
-//! Modes: open, getdents, statx, full, uring.
-//!
-//! Discovery walks the tree once (same filesystem only) and records every
-//! directory path and child name. Each timed run then replays only the kernel
-//! work a scan cannot avoid, with threads pulling directories from an atomic
-//! counter: no discovery dependency, no store, no locks. A real scan can
-//! approach these times, not beat them, so compare `bench-fs-index` against
-//! `full` at the same thread count.
-//!
-//!   open      open + close every directory
-//!   getdents  open + getdents64 every directory (names only)
-//!   statx     open + statx every entry, names known in advance
-//!   full      open + getdents64 + statx every entry: what a scan must do
-//!   uring     full, with statx pipelined through io_uring across directories
-//!             (URING_DEPTH, default 256; IOWQ_MAX caps kernel workers)
-//!
-//! Warm runs follow one untimed warmup. With COLD=1 the page, dentry and inode
-//! caches are dropped before every run, which needs passwordless sudo and slows
-//! the whole host. Every run prints how many statx calls succeeded, so modes can
-//! be checked for doing identical work.
-
 const std = @import("std");
 const linux = std.os.linux;
 const assert = std.debug.assert;
@@ -39,7 +15,6 @@ var directory_next: std.atomic.Value(u32) = .init(0);
 var stat_ok: std.atomic.Value(u64) = .init(0);
 var stat_failed: std.atomic.Value(u64) = .init(0);
 var open_failed: std.atomic.Value(u64) = .init(0);
-/// Sum of results, so the compiler cannot discard the syscalls' outputs.
 var checksum: std.atomic.Value(u64) = .init(0);
 
 const statx_mask = linux.STATX_TYPE | linux.STATX_SIZE | linux.STATX_BLOCKS | linux.STATX_INO;
@@ -165,17 +140,12 @@ fn stat_count(fd: i32, name: [*:0]const u8) u64 {
     return stat.blocks;
 }
 
-/// Open directories per io_uring thread. Each holds a descriptor until its
-/// last statx completes, so this bounds descriptors at threads times this.
 const uring_open_directories_max = 32;
 const uring_depth_max = 1024;
 
 const UringSlot = struct { name: [256]u8 align(8), directory: u32, stat: linux.Statx };
 const UringDirectory = struct { fd: i32, outstanding: u32, enumerating: bool };
 
-/// Keeps statx requests in flight across directories up to the ring depth.
-/// Names are copied into per-request slots so the getdents buffer can be
-/// reused at once; a directory closes when its last request completes.
 const Uring = struct {
     ring: linux.IoUring,
     slots: [uring_depth_max]UringSlot,
@@ -300,8 +270,6 @@ fn directory_open(directory: Directory) ?i32 {
     return @intCast(rc);
 }
 
-/// Breadth-first walk recording directory paths and child names, staying on
-/// the root's filesystem.
 fn discover(gpa: std.mem.Allocator, root: []const u8) !void {
     var root_stat: linux.Stat = undefined;
     const root_z = try gpa.dupeZ(u8, root);
@@ -348,7 +316,6 @@ fn discover_entry(
     if (linux.E.init(rc) != .SUCCESS) return;
     if (stat.mode & linux.S.IFMT != linux.S.IFDIR or stat.dev != device) return;
 
-    // Appending may move `paths`, so reserve before slicing the parent path.
     const parent_offset = directories.items[index].path_offset;
     const parent_z: [*:0]const u8 = @ptrCast(paths.items[parent_offset..].ptr);
     const parent_length = std.mem.len(parent_z);

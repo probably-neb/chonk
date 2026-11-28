@@ -18,11 +18,8 @@ var page_current: Page = Page.create_select();
 var page_next: ?Page = null;
 var row_next: ?u32 = null;
 
-/// One index and one listing for the life of the app; both allocate their
-/// fixed budgets once at startup.
 var index: fs_index.Index = undefined;
 var listing: fs_index.Listing = undefined;
-/// The row whose files `listing` currently holds.
 var listing_row: u32 = fs_index.Index.row_none;
 var listing_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
 const screenWidth = 600;
@@ -82,15 +79,12 @@ pub fn main() anyerror!void {
         .row_count_max = 1 << 22,
         .name_bytes_max = 1 << 27,
         .hardlink_slot_count = 1 << 20,
-        // Measured: warm scans want about one worker per core, cold scans want
-        // more requests in flight than cores; 16 to 32 serves both.
         .worker_count = std.math.clamp(cpu_count, 16, 32),
     });
     defer index.deinit(alloc_state);
     try listing.init(alloc_state, .{ .entry_count_max = 1 << 16, .name_bytes_max = 1 << 22 });
     defer listing.deinit(alloc_state);
 
-    // `chonk <path>` opens straight into the viewer.
     const args = try std.process.argsAlloc(alloc_state);
     defer std.process.argsFree(alloc_state, args);
     if (args.len > 1) page_next = Page.create_viewer(try alloc_state.dupeZ(u8, args[1]));
@@ -123,8 +117,6 @@ pub fn main() anyerror!void {
                     index.scan_start(pn.viewer.path) catch |err| {
                         std.debug.print("ERROR: failed to scan {s}: {any}\n", .{ pn.viewer.path, err });
                         alloc_state.free(pn.viewer.path);
-                        // The previous page was torn down above, so fall back
-                        // to selection rather than restoring it.
                         page_current = Page.create_select();
                         break :page_swap;
                     };
@@ -327,9 +319,6 @@ fn render_viewer(viewer_data: *Page.ViewerData) !void {
     });
 }
 
-/// Child directories come from the index, which keeps their totals current
-/// while the scan runs. Files come from a live listing, re-read whenever the
-/// current directory changes.
 fn viewer_dir_entries(row: u32) ![]DirEntry {
     if (listing_row != row) {
         if (index.row_path(row, .absolute, &listing_path_buffer)) |path| {
@@ -342,9 +331,6 @@ fn viewer_dir_entries(row: u32) ![]DirEntry {
         listing_row = row;
     }
 
-    // Workers push new children at the head while a directory is enumerated,
-    // so both walks start from one snapshot of the head; everything reachable
-    // from it is fully published and its links never change.
     const child_head = index.row_first_child(row);
     var child_count: usize = 0;
     var child = child_head;
@@ -357,7 +343,7 @@ fn viewer_dir_entries(row: u32) ![]DirEntry {
     while (child != fs_index.Index.row_none) : (child = index.next_sibling[child]) {
         dir_entries[dir_entry_count] = .{
             .name = index.row_name(child),
-            .size_bytes = @atomicLoad(u64, &index.size_blocks[child], .monotonic) * 512,
+            .disk_usage_bytes = @atomicLoad(u64, &index.size_blocks[child], .monotonic) * fs_index.stat_block_bytes,
             .row = child,
         };
         dir_entry_count += 1;
@@ -365,7 +351,7 @@ fn viewer_dir_entries(row: u32) ![]DirEntry {
     for (listing.entries[0..listing.entry_count]) |*entry| {
         dir_entries[dir_entry_count] = .{
             .name = listing.entry_name(entry),
-            .size_bytes = entry.size_blocks * 512,
+            .disk_usage_bytes = entry.size_blocks * fs_index.stat_block_bytes,
             .row = fs_index.Index.row_none,
         };
         dir_entry_count += 1;
@@ -373,7 +359,7 @@ fn viewer_dir_entries(row: u32) ![]DirEntry {
     if (rest_count > 0) {
         dir_entries[dir_entry_count] = .{
             .name = try std.fmt.allocPrint(frame_arena_alloc, "{d} more files", .{listing.rest.count}),
-            .size_bytes = listing.rest.size_blocks * 512,
+            .disk_usage_bytes = listing.rest.size_blocks * fs_index.stat_block_bytes,
             .row = fs_index.Index.row_none,
         };
         dir_entry_count += 1;
@@ -499,7 +485,7 @@ fn render_dir_entry(viewer_data: *Page.ViewerData, entry: DirEntry, entry_index:
             },
         })({});
 
-        const size_str = fmt_file_size(frame_arena_alloc, entry.size_bytes);
+        const size_str = fmt_file_size(frame_arena_alloc, entry.disk_usage_bytes);
         clay.text(size_str, .{ .letter_spacing = 4, .wrap_mode = .none });
         clay.UI()(.{ .layout = .{ .sizing = .{ .w = .fixed(20) } } })({});
 
@@ -612,14 +598,12 @@ fn is_hovered(id: clay.ElementId) bool {
 
 pub const DirEntry = struct {
     name: []const u8,
-    /// Disk usage: allocated blocks, matching `du`.
-    size_bytes: u64,
-    /// The index row of a directory, or `row_none` for a file.
+    disk_usage_bytes: u64,
     row: u32,
 
     pub fn gt_than(_: void, lhs: DirEntry, rhs: DirEntry) bool {
-        return lhs.size_bytes > rhs.size_bytes or
-            (lhs.size_bytes == rhs.size_bytes and std.mem.lessThan(u8, lhs.name, rhs.name));
+        return lhs.disk_usage_bytes > rhs.disk_usage_bytes or
+            (lhs.disk_usage_bytes == rhs.disk_usage_bytes and std.mem.lessThan(u8, lhs.name, rhs.name));
     }
 };
 
