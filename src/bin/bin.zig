@@ -370,7 +370,7 @@ fn breadcrumbs_build() void {
         const is_current = depth + 1 == app.nav_depth;
         if (depth > 0) {
             ui.set_next(.fg_color, theme.muted);
-            _ = ui.label("/");
+            _ = ui.label("›");
         }
         ui.set_next(.fg_color, if (is_current) theme.foreground else theme.muted);
         ui.set_next_size(.text(1), .pixels(32, 1));
