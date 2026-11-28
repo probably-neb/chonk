@@ -23,6 +23,7 @@ const theme = struct {
     const font_body_px = 15;
     const font_small_px = 13;
     const font_crumb_px = 17;
+    const font_wordmark_px = 30;
     const header_height_px = 60;
     const row_height_px = 40;
     const gap_px = 14;
@@ -347,14 +348,14 @@ fn header_build(row: u32) void {
     ui.set_next(.child_gap_px, 4);
     _ = ui.push_parent_box("header", .{ .clip = true });
     defer ui.pop_parent();
+    ui.push(.text_cap_height_px, text.font_system.cap_height(.display, theme.font_wordmark_px));
 
     ui.set_next(.font_face, .display);
-    ui.set_next(.font_size_px, 30);
+    ui.set_next(.font_size_px, theme.font_wordmark_px);
     ui.set_next(.fg_color, theme.accent);
     _ = ui.label("chonk");
     ui.spacer(.pixels(14, 1));
     if (back_button_build()) app.request = .up;
-    ui.spacer(.pixels(6, 1));
     ui.set_next_size(.fill, .fraction(1, 1));
     ui.set_next(.child_layout_axis, .x);
     ui.set_next(.child_align_y, .center);
@@ -364,10 +365,12 @@ fn header_build(row: u32) void {
     ui.pop_parent();
     ui.spacer(.pixels(12, 1));
     status_build(row);
+    ui.pop(.text_cap_height_px);
 }
 
 fn back_button_build() bool {
-    ui.set_next_size(.pixels(28, 1), .pixels(36, 1));
+    ui.set_next_size(.text(1), .pixels(36, 1));
+    ui.set_next_padding(8, 0);
     ui.set_next(.font_face, .display);
     ui.set_next(.font_size_px, 26);
     ui.set_next(.text_align, .center);
@@ -408,7 +411,7 @@ fn breadcrumbs_build() void {
 
 fn status_build(row: u32) void {
     const scanning = app.index.row_state(0) != .complete;
-    ui.set_next_size(.fit, .pixels(32, 1));
+    ui.set_next_size(.fit, .fraction(1, 1));
     ui.set_next(.child_layout_axis, .x);
     ui.set_next(.child_align_y, .center);
     ui.set_next(.child_gap_px, 8);
@@ -416,10 +419,18 @@ fn status_build(row: u32) void {
     defer ui.pop_parent();
     if (scanning) {
         const pulse = (@sin(@as(f32, @floatCast(rl.getTime())) * 6) + 1) / 2;
+        const cap_drop = ui.top(.text_cap_height_px) -
+            text.font_system.cap_height(.body, theme.font_small_px);
+        ui.set_next_size(.pixels(8, 1), .fraction(1, 1));
+        ui.set_next(.child_align_y, .center);
+        _ = ui.push_parent_box("dot", .{});
+        ui.spacer(.pixels(cap_drop, 1));
         swatch_build(Color.lerp(theme.accent, theme.palette[1], pulse), 8);
+        ui.pop_parent();
     }
     ui.set_next(.fg_color, theme.muted);
     ui.set_next(.font_size_px, theme.font_small_px);
+    ui.set_next_size(.text(1), .fraction(1, 1));
     _ = ui.label(status_text(row, scanning));
 }
 

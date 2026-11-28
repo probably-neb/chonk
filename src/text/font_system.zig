@@ -26,14 +26,32 @@ const FaceState = struct {
     ft_face: freetype.Face,
     hb_font: harfbuzz.Font,
     pixel_size_current: u16,
+    cap_height_em: f32,
 
     fn init(ft_library: freetype.Library, face: Face, pixel_size: u16) !FaceState {
         const ft_face = try ft_library.createFaceMemory(face.bytes(), 0);
         errdefer ft_face.deinit();
+        try ft_face.loadChar('H', .{ .no_scale = true });
+        const cap_height_units: f32 = @floatFromInt(ft_face.glyph().metrics().horiBearingY);
+        const cap_height_em = cap_height_units / @as(f32, @floatFromInt(ft_face.unitsPerEM()));
+        assert(cap_height_em > 0 and cap_height_em < 1);
         try ft_face.setPixelSizes(0, pixel_size);
         const hb_font = harfbuzz.Font.fromFreetypeFace(ft_face);
         hb_font.freetypeFaceChanged();
-        return .{ .ft_face = ft_face, .hb_font = hb_font, .pixel_size_current = pixel_size };
+        return .{
+            .ft_face = ft_face,
+            .hb_font = hb_font,
+            .pixel_size_current = pixel_size,
+            .cap_height_em = cap_height_em,
+        };
+    }
+
+    fn size_set(state: *FaceState, pixel_size: u16) bool {
+        if (pixel_size == state.pixel_size_current) return true;
+        state.ft_face.setPixelSizes(0, pixel_size) catch return false;
+        state.hb_font.freetypeFaceChanged();
+        state.pixel_size_current = pixel_size;
+        return true;
     }
 
     fn deinit(state: *FaceState) void {
@@ -94,12 +112,8 @@ pub const FontSystem = struct {
     fn shape(font_system: *FontSystem, face: Face, text: []const u8, font_size_px: f32) ?u16 {
         assert(text.len > 0);
         const pixel_size = pixel_size_from_float(font_size_px) orelse return null;
+        if (!font_system.faces[@backingInt(face)].size_set(pixel_size)) return null;
         const state = &font_system.faces[@backingInt(face)];
-        if (pixel_size != state.pixel_size_current) {
-            state.ft_face.setPixelSizes(0, pixel_size) catch return null;
-            state.hb_font.freetypeFaceChanged();
-            state.pixel_size_current = pixel_size;
-        }
         font_system.shape_buffer.reset();
         font_system.shape_buffer.addUTF8(text, 0, null);
         font_system.shape_buffer.guessSegmentProps();
@@ -125,6 +139,24 @@ pub const FontSystem = struct {
         const metrics = font_system.faces[@backingInt(face)].ft_face.size().metrics();
         const height = f26_6_to_f32(@intCast(metrics.ascender - metrics.descender));
         return .{ @max(pen_x, 0), @max(height, 0) };
+    }
+
+    pub fn cap_height(font_system: *const FontSystem, face: Face, font_size_px: f32) f32 {
+        const pixel_size = pixel_size_from_float(font_size_px) orelse return 0;
+        const cap_height_em = font_system.faces[@backingInt(face)].cap_height_em;
+        return cap_height_em * @as(f32, @floatFromInt(pixel_size));
+    }
+
+    pub fn baseline_top(
+        font_system: *FontSystem,
+        face: Face,
+        font_size_px: f32,
+        baseline_y: f32,
+    ) f32 {
+        const pixel_size = pixel_size_from_float(font_size_px) orelse return baseline_y;
+        const state = &font_system.faces[@backingInt(face)];
+        if (!state.size_set(pixel_size)) return baseline_y;
+        return baseline_y - f26_6_to_f32(@intCast(state.ft_face.size().metrics().ascender));
     }
 
     pub fn draw_text(

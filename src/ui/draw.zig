@@ -116,8 +116,17 @@ fn text_draw(box: *const ui.Box) void {
     const width_available = @as(f32, @floatFromInt(box.rect.w)) - padding_x * 2;
     const free_x = @max(width_available - box.text_size_px[0], 0);
     const x = x_start + free_x * box.text_align.factor();
-    const free_y = @as(f32, @floatFromInt(box.rect.h)) - box.text_size_px[1];
-    const y = @as(f32, @floatFromInt(box.rect.y)) + free_y / 2;
+    const center_y = @as(f32, @floatFromInt(box.rect.y)) +
+        @as(f32, @floatFromInt(box.rect.h)) / 2;
+    const cap_height = if (box.text_cap_height_px > 0)
+        box.text_cap_height_px
+    else
+        text.font_system.cap_height(box.font_face, box.font_size_px);
+    const y = text.font_system.baseline_top(
+        box.font_face,
+        box.font_size_px,
+        center_y + cap_height / 2,
+    );
     text.font_system.draw_text(
         box.font_face,
         box.display_string,

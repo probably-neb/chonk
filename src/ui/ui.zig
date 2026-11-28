@@ -260,6 +260,7 @@ pub const Box = struct {
     text_align: Align = .start,
     text_size_px: [2]f32 = .{ 0, 0 },
     font_face: Face = .body,
+    text_cap_height_px: f32 = 0,
     font_size_px: f32 = 0,
     text_spacing_px: f32 = 0,
     pref_size: [2]Size = .{ .{}, .{} },
@@ -417,6 +418,7 @@ const stack_declarations = .{
     .{ "child_gap_px", f32, @as(f32, 0) },
     .{ "text_align", Align, Align.start },
     .{ "font_face", Face, Face.body },
+    .{ "text_cap_height_px", f32, 0 },
     .{ "font_size_px", f32, @as(f32, 16) },
     .{ "text_spacing_px", f32, @as(f32, 0) },
     .{ "fixed_x", f32, @as(f32, 0) },
@@ -786,6 +788,7 @@ fn box_style_apply(box: *Box, flags_extra: BoxFlags) void {
     box.child_gap_px = top(.child_gap_px);
     box.text_align = top(.text_align);
     box.font_face = top(.font_face);
+    box.text_cap_height_px = top(.text_cap_height_px);
     box.font_size_px = top(.font_size_px);
     box.text_spacing_px = top(.text_spacing_px);
     box.fixed_position = .{ top(.fixed_x), top(.fixed_y) };
