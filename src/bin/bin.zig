@@ -9,9 +9,6 @@ const Color = ui.Color;
 
 const theme = struct {
     const background: Color = .hex(0x17131f);
-    const surface: Color = .hex(0x221c2e);
-    const surface_hover: Color = .hex(0x30283f);
-    const border: Color = .hex(0x342b47);
     const foreground: Color = .hex(0xfff6e9);
     const muted: Color = .hex(0x9d92b3);
     const accent: Color = .hex(0xff7a59);
@@ -26,7 +23,6 @@ const theme = struct {
     const font_body_px = 15;
     const font_small_px = 13;
     const font_crumb_px = 17;
-    const radius_px = 12;
     const header_height_px = 60;
     const row_height_px = 40;
     const gap_px = 14;
@@ -287,25 +283,18 @@ fn select_path_build(path: fs_index.TopLevelPath, path_index: u32) bool {
     ui.set_next_size(.fraction(1, 1), .pixels(76, 1));
     ui.set_next(.child_layout_axis, .x);
     ui.set_next(.child_align_y, .center);
-    ui.set_next_padding(22, 0);
-    ui.set_next(.child_gap_px, 16);
-    ui.set_next(.bg_color, theme.surface);
-    ui.set_next(.hot_bg_color, theme.surface_hover);
-    ui.set_next(.corner_radius_px, 18);
-    const card = ui.push_parent_box(ui.print("##path{d}", .{path_index}), .{
-        .clickable = true,
-        .draw_background = true,
-        .draw_hot_effects = true,
-    });
+    ui.set_next(.child_gap_px, 18);
+    const card = ui.push_parent_box(ui.print("##path{d}", .{path_index}), .{ .clickable = true });
     defer ui.pop_parent();
-    swatch_build(theme.color_for(path_index, .directory), 18);
+    const color = theme.color_for(path_index, .directory);
+    swatch_build(color, 18);
 
     ui.set_next_size(.fill, .fit);
     ui.set_next(.child_gap_px, 2);
     _ = ui.push_parent_box("", .{});
     ui.set_next(.font_face, .display);
-    ui.set_next(.font_size_px, 22);
-    ui.set_next(.fg_color, theme.foreground);
+    ui.set_next(.font_size_px, 26);
+    ui.set_next(.fg_color, Color.lerp(theme.foreground, color, card.hot_t));
     _ = ui.label(path.path);
     if (path.device.len > 0) {
         ui.set_next(.font_size_px, theme.font_small_px);
@@ -386,20 +375,12 @@ fn header_build(row: u32) void {
 }
 
 fn back_button_build() bool {
-    ui.set_next_size(.pixels(36, 1), .pixels(36, 1));
+    ui.set_next_size(.pixels(28, 1), .pixels(36, 1));
     ui.set_next(.font_face, .display);
-    ui.set_next(.font_size_px, 22);
+    ui.set_next(.font_size_px, 26);
     ui.set_next(.text_align, .center);
-    ui.set_next(.fg_color, theme.foreground);
-    ui.set_next(.bg_color, theme.surface);
-    ui.set_next(.hot_bg_color, theme.surface_hover);
-    ui.set_next(.corner_radius_px, 18);
-    const button = ui.build_box("‹##back", .{
-        .clickable = true,
-        .draw_text = true,
-        .draw_background = true,
-        .draw_hot_effects = true,
-    });
+    const button = ui.build_box("‹##back", .{ .clickable = true, .draw_text = true });
+    button.fg_color = Color.lerp(theme.muted, theme.accent, button.hot_t);
     return ui.box_signal(button).clicked();
 }
 
@@ -417,21 +398,17 @@ fn breadcrumbs_build() void {
         }
         ui.set_next(.font_face, .display);
         ui.set_next(.font_size_px, theme.font_crumb_px);
-        ui.set_next(.fg_color, if (is_current) theme.foreground else theme.muted);
         ui.set_next_size(.text(1), .pixels(34, 1));
-        ui.set_next_padding(8, 0);
-        ui.set_next(.hot_bg_color, theme.surface_hover);
-        ui.set_next(.corner_radius_px, 10);
+        ui.set_next_padding(6, 0);
         const crumb = ui.build_box_display(
             ui.print("crumb{d}", .{depth}),
             app.index.row_name(crumb_row),
-            .{
-                .clickable = !is_current,
-                .draw_text = true,
-                .draw_background = !is_current,
-                .draw_hot_effects = !is_current,
-            },
+            .{ .clickable = !is_current, .draw_text = true },
         );
+        crumb.fg_color = if (is_current)
+            theme.foreground
+        else
+            Color.lerp(theme.muted, theme.accent, crumb.hot_t);
         if (!is_current and ui.box_signal(crumb).clicked()) app.request = .{ .crumb = depth };
     }
 }
@@ -441,11 +418,8 @@ fn status_build(row: u32) void {
     ui.set_next_size(.fit, .pixels(32, 1));
     ui.set_next(.child_layout_axis, .x);
     ui.set_next(.child_align_y, .center);
-    ui.set_next_padding(14, 0);
     ui.set_next(.child_gap_px, 8);
-    ui.set_next(.bg_color, theme.surface);
-    ui.set_next(.corner_radius_px, 16);
-    _ = ui.push_parent_box("status", .{ .draw_background = true });
+    _ = ui.push_parent_box("status", .{});
     defer ui.pop_parent();
     if (scanning) {
         const pulse = (@sin(@as(f32, @floatCast(rl.getTime())) * 6) + 1) / 2;
@@ -500,14 +474,12 @@ fn sidebar_build(row: u32, viewer_width: i32, hover_previous: ?u32) void {
         theme.sidebar_max_px,
     );
     ui.set_next_size(.pixels(width, 1), .fill);
-    ui.set_next(.bg_color, theme.surface);
-    ui.set_next(.corner_radius_px, theme.radius_px * 1.5);
-    ui.set_next_padding(8, 8);
-    _ = ui.push_parent_box("sidebar", .{ .draw_background = true, .clip = true });
+    _ = ui.push_parent_box("sidebar", .{ .clip = true });
     defer ui.pop_parent();
 
     ui.set_next_size(.fill, .fit);
-    ui.set_next_padding(10, 10);
+    ui.set_next_padding(4, 0);
+    ui.set_next(.child_gap_px, 2);
     _ = ui.push_parent_box("summary", .{});
     ui.set_next(.font_face, .display);
     ui.set_next(.font_size_px, 34);
@@ -520,6 +492,7 @@ fn sidebar_build(row: u32, viewer_width: i32, hover_previous: ?u32) void {
         app.entry_count, noun, app.index.row_name(row),
     }));
     ui.pop_parent();
+    ui.spacer(.pixels(theme.gap_px, 1));
     list_build(row, hover_previous);
 }
 
@@ -534,7 +507,7 @@ fn list_build(row: u32, hover_previous: ?u32) void {
 
     if (app.listing.status == .open_failed or app.listing.status == .read_failed) {
         ui.set_next(.fg_color, theme.danger);
-        ui.set_next_padding(10, 8);
+        ui.set_next_padding(4, 8);
         _ = ui.label("some of this folder couldn't be read");
     }
     const row_height: f32 = theme.row_height_px;
@@ -562,27 +535,27 @@ fn entry_row_build(entry: Entry, index: u32, linked: bool) ui.Signal {
     const is_directory = entry.kind == .directory;
     const color = app.entry_colors[index];
     ui.set_next_size(.fraction(1, 1), .pixels(theme.row_height_px, 1));
-    ui.set_next_padding(10, 0);
+    ui.set_next_padding(4, 0);
     ui.set_next(.child_align_y, .center);
     ui.set_next(.child_gap_px, 5);
-    ui.set_next(.bg_color, if (linked) theme.surface_hover else Color.transparent);
-    ui.set_next(.hot_bg_color, theme.surface_hover);
-    ui.set_next(.corner_radius_px, 10);
     const key = if (entry.kind == .rest) "##rest" else ui.print("##{s}", .{entry.name});
-    const row_box = ui.push_parent_box(key, .{
-        .clickable = true,
-        .draw_background = true,
-        .draw_hot_effects = true,
-    });
+    const row_box = ui.push_parent_box(key, .{ .clickable = true });
     defer ui.pop_parent();
+    const hot = if (linked) 1 else row_box.hot_t;
+    const ink = if (entry.kind == .rest) theme.muted else theme.foreground;
 
     ui.set_next_size(.fraction(1, 1), .fit);
     ui.set_next(.child_layout_axis, .x);
     ui.set_next(.child_align_y, .center);
     ui.set_next(.child_gap_px, 10);
     _ = ui.push_parent_box("", .{});
-    swatch_build(color, 10);
-    ui.set_next(.fg_color, if (entry.kind == .rest) theme.muted else theme.foreground);
+    ui.set_next_size(.pixels(14, 1), .pixels(14, 1));
+    ui.set_next(.child_align_x, .center);
+    ui.set_next(.child_align_y, .center);
+    _ = ui.push_parent_box("", .{});
+    swatch_build(color, 9 + 5 * hot);
+    ui.pop_parent();
+    ui.set_next(.fg_color, Color.lerp(ink, color, hot));
     ui.set_next(.font_size_px, theme.font_body_px);
     ui.set_next_size(.fill, .text(1));
     _ = ui.label(entry.name);
@@ -640,16 +613,14 @@ fn tooltip_build(map: *ui.Box) void {
     ui.set_next(.fixed_x, @floatFromInt(@max(x, 8)));
     ui.set_next(.fixed_y, @floatFromInt(@max(y, 8)));
     ui.set_next(.bg_color, theme.tooltip);
-    ui.set_next(.border_color, theme.border);
-    ui.set_next(.border_width_px, 1);
-    ui.set_next(.corner_radius_px, 12);
+    ui.set_next(.corner_radius_px, 10);
     ui.set_next_padding(14, 10);
     ui.set_next(.child_gap_px, 2);
-    _ = ui.push_parent_box("tooltip", ui.BoxFlags.merge(ui.BoxFlags.border_all, .{
+    _ = ui.push_parent_box("tooltip", .{
         .floating_x = true,
         .floating_y = true,
         .draw_background = true,
-    }));
+    });
     defer ui.pop_parent();
     ui.set_next(.font_face, .display);
     ui.set_next(.font_size_px, 18);
