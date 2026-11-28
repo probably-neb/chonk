@@ -39,7 +39,7 @@ fn pass_standalone(root: *Box, comptime axis: Axis) void {
 }
 
 fn resolve_standalone(box: *Box, comptime axis: Axis) void {
-    const axis_index = @intFromEnum(axis);
+    const axis_index = @backingInt(axis);
     const size = box.pref_size[axis_index];
     switch (size.kind) {
         .pixels => box.fixed_size[axis_index] = size.value,
@@ -67,7 +67,7 @@ fn pass_upwards_dependent(root: *Box, comptime axis: Axis) void {
 }
 
 fn resolve_upwards(box: *Box, comptime axis: Axis) void {
-    const axis_index = @intFromEnum(axis);
+    const axis_index = @backingInt(axis);
     if (box.pref_size[axis_index].kind != .parent_pct) return;
 
     const frac = box.pref_size[axis_index].value;
@@ -76,7 +76,7 @@ fn resolve_upwards(box: *Box, comptime axis: Axis) void {
 }
 
 fn ancestor_resolved_size(box: *Box, comptime axis: Axis) f32 {
-    const axis_index = @intFromEnum(axis);
+    const axis_index = @backingInt(axis);
     var parent = box.parent;
     while (parent) |ancestor| {
         const kind = ancestor.pref_size[axis_index].kind;
@@ -121,7 +121,7 @@ fn post_order_walk(node: *Box, comptime axis: Axis) void {
 }
 
 fn resolve_downwards(box: *Box, comptime axis: Axis) void {
-    const axis_index = @intFromEnum(axis);
+    const axis_index = @backingInt(axis);
     if (box.pref_size[axis_index].kind != .children_sum) return;
 
     const insets = border_insets(box);
@@ -158,7 +158,7 @@ fn pass_constraints(root: *Box, comptime axis: Axis) void {
 }
 
 fn constrain_subtree(parent: *Box, comptime axis: Axis) void {
-    const axis_index = @intFromEnum(axis);
+    const axis_index = @backingInt(axis);
     const insets = border_insets(parent);
     const avail = @max(parent.fixed_size[axis_index] - insets.before[axis_index] - insets.after[axis_index], 0);
     const allow_overflow = if (axis == .x) parent.flags.allow_overflow_x else parent.flags.allow_overflow_y;
@@ -200,7 +200,7 @@ fn constrain_subtree(parent: *Box, comptime axis: Axis) void {
 }
 
 fn constrain_layout_axis(parent: *Box, comptime axis: Axis, avail: f32) void {
-    const axis_index = @intFromEnum(axis);
+    const axis_index = @backingInt(axis);
     var total: f32 = 0;
     var total_weighted: f32 = 0;
 
@@ -229,7 +229,7 @@ fn constrain_layout_axis(parent: *Box, comptime axis: Axis, avail: f32) void {
 }
 
 fn constrain_cross_axis(parent: *Box, comptime axis: Axis, avail: f32) void {
-    const axis_index = @intFromEnum(axis);
+    const axis_index = @backingInt(axis);
 
     var next_child = parent.first;
     while (next_child) |child| {
@@ -249,7 +249,7 @@ fn pass_position(root: *Box, comptime axis: Axis) void {
 }
 
 fn position_subtree(parent: *Box, comptime axis: Axis) void {
-    const axis_index = @intFromEnum(axis);
+    const axis_index = @backingInt(axis);
     const insets = border_insets(parent);
 
     const parent_origin: f32 = if (axis == .x)
