@@ -390,11 +390,12 @@ fn breadcrumbs_build() void {
     while (depth < app.nav_depth) : (depth += 1) {
         const crumb_row = app.nav[depth];
         const is_current = depth + 1 == app.nav_depth;
-        if (depth > 0) {
+        const parent_name = if (depth > 0) app.index.row_name(app.nav[depth - 1]) else "/";
+        if (!std.mem.endsWith(u8, parent_name, "/")) {
             ui.set_next(.font_face, .display);
             ui.set_next(.font_size_px, theme.font_crumb_px);
             ui.set_next(.fg_color, theme.muted);
-            _ = ui.label("›");
+            _ = ui.label("/");
         }
         ui.set_next(.font_face, .display);
         ui.set_next(.font_size_px, theme.font_crumb_px);
