@@ -245,7 +245,6 @@ fn nested_tile_draw(
 fn loose_files_draw(block: Region, frame: ui.Color, color: ui.Color) void {
     rounded_fill(block, ui.Color.lerp(frame, color, 0.12));
     hatch_draw(inset(block, 4), ui.Color.lerp(frame, color, 0.3));
-    nested_label_draw(block, "files", frame);
 }
 
 fn nested_shade(child_index: usize) f32 {
