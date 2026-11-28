@@ -1,13 +1,9 @@
 const std = @import("std");
 const Index = @import("fs-index").Index;
 
-pub fn main() !void {
-    var gpa_state: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = gpa_state.deinit();
-    const gpa = gpa_state.allocator();
-
-    const args = try std.process.argsAlloc(gpa);
-    defer std.process.argsFree(gpa, args);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) return error.MissingPath;
     const runs: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 5;
     const cpu_count: u32 = @intCast(try std.Thread.getCpuCount());
@@ -15,7 +11,7 @@ pub fn main() !void {
         try std.fmt.parseInt(u32, args[3], 10)
     else
         std.math.clamp(cpu_count, 16, 32);
-    const cold = std.posix.getenv("COLD") != null;
+    const cold = init.environ_map.get("COLD") != null;
 
     var index: Index = undefined;
     try index.init(std.heap.page_allocator, .{
@@ -29,11 +25,11 @@ pub fn main() !void {
     std.debug.print("path={s} workers={d} cold={}\n", .{ args[1], workers, cold });
     var run: u32 = 0;
     while (run < runs) : (run += 1) {
-        if (cold) try caches_drop(gpa);
-        var timer = try std.time.Timer.start();
+        if (cold) try caches_drop(io);
+        const start = std.Io.Timestamp.now(io, .awake);
         try index.scan_start(args[1]);
         index.scan_wait();
-        const elapsed_ns = timer.read();
+        const elapsed_ns = start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
         const format = "run={d} ms={d:.1} rows={d} entries={d} blocks={d} bytes={d} " ++
             "errors={d} dropped={d}\n";
         std.debug.print(format, .{
@@ -49,10 +45,9 @@ pub fn main() !void {
     }
 }
 
-fn caches_drop(gpa: std.mem.Allocator) !void {
+fn caches_drop(io: std.Io) !void {
     const command = "sync; echo 3 > /proc/sys/vm/drop_caches";
-    const argv = [_][]const u8{ "sudo", "-n", "sh", "-c", command };
-    var child = std.process.Child.init(&argv, gpa);
-    const term = try child.spawnAndWait();
-    if (term != .Exited or term.Exited != 0) return error.CachesDropFailed;
+    var child = try std.process.spawn(io, .{ .argv = &.{ "sudo", "-n", "sh", "-c", command } });
+    const term = try child.wait(io);
+    if (term != .exited or term.exited != 0) return error.CachesDropFailed;
 }

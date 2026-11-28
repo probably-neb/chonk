@@ -15,30 +15,26 @@ pub const TopLevelPath = struct {
     device: ?[:0]const u8 = null,
 };
 
-pub fn get_top_level_paths(alloc: Allocator, scratch: Allocator) ![]TopLevelPath {
+pub fn get_top_level_paths(
+    alloc: Allocator,
+    scratch: Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+) ![]TopLevelPath {
     var file_list = std.array_list.Managed(TopLevelPath).init(alloc);
 
     home: {
-        const home_path = std.process.getEnvVarOwned(scratch, "HOME") catch |err| {
-            std.debug.print("ERROR: failed to read home dir env var: {any}\n", .{err});
-            break :home;
-        };
+        const home_path = environ_map.get("HOME") orelse break :home;
         if (home_path.len == 0) {
             break :home;
         }
-        const home_path_zt = try alloc.dupeZ(u8, home_path);
+        const home_path_zt = try alloc.dupeSentinel(u8, home_path, 0);
 
         try file_list.append(.{ .path = home_path_zt });
     }
 
     mounts: {
-        const mounts_file = std.fs.openFileAbsolute("/proc/mounts", .{
-            .mode = .read_only,
-        }) catch |err| {
-            std.debug.print("ERROR: failed to retrieve mount points: {any}\n", .{err});
-            break :mounts;
-        };
-        const contents = mounts_file.readToEndAlloc(scratch, std.math.maxInt(usize)) catch |err| {
+        const contents = std.Io.Dir.cwd().readFileAlloc(io, "/proc/mounts", scratch, .unlimited) catch |err| {
             std.debug.print("ERROR: failed to read mount points file: {any}\n", .{err});
             break :mounts;
         };
@@ -54,8 +50,8 @@ pub fn get_top_level_paths(alloc: Allocator, scratch: Allocator) ![]TopLevelPath
                 continue;
             }
             try file_list.append(.{
-                .path = try alloc.dupeZ(u8, path),
-                .device = try alloc.dupeZ(u8, device),
+                .path = try alloc.dupeSentinel(u8, path, 0),
+                .device = try alloc.dupeSentinel(u8, device, 0),
             });
         }
     }

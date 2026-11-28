@@ -17,17 +17,21 @@ var stat_failed: std.atomic.Value(u64) = .init(0);
 var open_failed: std.atomic.Value(u64) = .init(0);
 var checksum: std.atomic.Value(u64) = .init(0);
 
-const statx_mask = linux.STATX_TYPE | linux.STATX_SIZE | linux.STATX_BLOCKS | linux.STATX_INO;
+const statx_mask: linux.STATX = .{ .TYPE = true, .SIZE = true, .BLOCKS = true, .INO = true };
 const getdents_buffer_size = 64 * 1024;
 
-pub fn main() !void {
-    var gpa_state: std.heap.DebugAllocator(.{}) = .init;
-    const gpa = gpa_state.allocator();
-    const args = try std.process.argsAlloc(gpa);
+var io: std.Io = undefined;
+var environ: *std.process.Environ.Map = undefined;
+
+pub fn main(init: std.process.Init) !void {
+    io = init.io;
+    environ = init.environ_map;
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 5) return error.Usage;
     const runs = try std.fmt.parseInt(u32, args[2], 10);
     if (runs == 0 or runs > 32) return error.RunsOutOfRange;
-    const cold = std.posix.getenv("COLD") != null;
+    const cold = environ.get("COLD") != null;
 
     try discover(gpa, args[1]);
     std.debug.print("path={s} directories={d} entries={d} cold={}\n", .{
@@ -41,16 +45,16 @@ pub fn main() !void {
         var thread_iterator = std.mem.tokenizeScalar(u8, args[4], ',');
         while (thread_iterator.next()) |threads_text| {
             const threads = try std.fmt.parseInt(u32, threads_text, 10);
-            try measure(gpa, mode, threads, runs, cold);
+            try measure(mode, threads, runs, cold);
         }
     }
 }
 
-fn measure(gpa: std.mem.Allocator, mode: Mode, threads: u32, runs: u32, cold: bool) !void {
+fn measure(mode: Mode, threads: u32, runs: u32, cold: bool) !void {
     var samples: [32]u64 = undefined;
     if (!cold) _ = try run(mode, threads);
     for (samples[0..runs]) |*sample| {
-        if (cold) try caches_drop(gpa);
+        if (cold) try caches_drop();
         stat_ok.store(0, .monotonic);
         stat_failed.store(0, .monotonic);
         open_failed.store(0, .monotonic);
@@ -79,12 +83,12 @@ fn run(mode: Mode, threads: u32) !u64 {
     var handles: [256]std.Thread = undefined;
     if (threads > handles.len) return error.TooManyThreads;
     directory_next.store(0, .monotonic);
-    var timer = try std.time.Timer.start();
+    const start = std.Io.Timestamp.now(io, .awake);
     for (handles[0..threads]) |*handle| {
         handle.* = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, worker, .{mode});
     }
     for (handles[0..threads]) |handle| handle.join();
-    return timer.read();
+    return @intCast(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds);
 }
 
 fn worker(mode: Mode) void {
@@ -116,8 +120,8 @@ fn worker(mode: Mode) void {
 fn worker_enumerate(fd: i32, buffer: []align(8) u8, stat: bool) u64 {
     var sum: u64 = 0;
     while (true) {
-        const rc = linux.getdents64(fd, buffer.ptr, buffer.len);
-        if (linux.E.init(rc) != .SUCCESS or rc == 0) return sum;
+        const rc = linux.getdents64(fd, buffer.ptr, @intCast(buffer.len));
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return sum;
         var offset: usize = 0;
         while (offset < rc) {
             const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
@@ -132,7 +136,7 @@ fn worker_enumerate(fd: i32, buffer: []align(8) u8, stat: bool) u64 {
 fn stat_count(fd: i32, name: [*:0]const u8) u64 {
     var stat: linux.Statx = undefined;
     const rc = linux.statx(fd, name, linux.AT.SYMLINK_NOFOLLOW, statx_mask, &stat);
-    if (linux.E.init(rc) != .SUCCESS) {
+    if (linux.errno(rc) != .SUCCESS) {
         _ = stat_failed.fetchAdd(1, .monotonic);
         return 0;
     }
@@ -201,7 +205,7 @@ fn uring_worker() void {
     if (iowq_max != 0) {
         var workers = [2]u32{ iowq_max, iowq_max };
         const rc = linux.io_uring_register(uring.ring.fd, .REGISTER_IOWQ_MAX_WORKERS, &workers, 2);
-        assert(linux.E.init(rc) == .SUCCESS);
+        assert(linux.errno(rc) == .SUCCESS);
     }
     uring.slots_free_count = depth;
     for (uring.slots_free[0..depth], 0..) |*free, index| free.* = @intCast(index);
@@ -229,8 +233,8 @@ fn uring_worker() void {
 fn uring_enumerate(uring: *Uring, open_index: u32, buffer: []align(8) u8) void {
     const fd = uring.open[open_index].fd;
     while (true) {
-        const rc = linux.getdents64(fd, buffer.ptr, buffer.len);
-        if (linux.E.init(rc) != .SUCCESS or rc == 0) return;
+        const rc = linux.getdents64(fd, buffer.ptr, @intCast(buffer.len));
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
         var offset: usize = 0;
         while (offset < rc) {
             const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
@@ -263,7 +267,7 @@ fn directory_open(directory: Directory) ?i32 {
         .NOFOLLOW = true,
     };
     const rc = linux.openat(linux.AT.FDCWD, path, flags, 0);
-    if (linux.E.init(rc) != .SUCCESS) {
+    if (linux.errno(rc) != .SUCCESS) {
         _ = open_failed.fetchAdd(1, .monotonic);
         return null;
     }
@@ -271,9 +275,10 @@ fn directory_open(directory: Directory) ?i32 {
 }
 
 fn discover(gpa: std.mem.Allocator, root: []const u8) !void {
-    var root_stat: linux.Stat = undefined;
-    const root_z = try gpa.dupeZ(u8, root);
-    if (linux.E.init(linux.stat(root_z, &root_stat)) != .SUCCESS) return error.RootStatFailed;
+    var root_stat: linux.Statx = undefined;
+    const root_z = try gpa.dupeSentinel(u8, root, 0);
+    const root_rc = linux.statx(linux.AT.FDCWD, root_z, 0, .{ .MNT_ID = true }, &root_stat);
+    if (linux.errno(root_rc) != .SUCCESS) return error.RootStatFailed;
     try directories.append(gpa, .{ .path_offset = 0, .names_offset = 0, .names_count = 0 });
     try paths.appendSlice(gpa, root_z[0 .. root.len + 1]);
 
@@ -284,14 +289,14 @@ fn discover(gpa: std.mem.Allocator, root: []const u8) !void {
         defer _ = linux.close(fd);
         directories.items[index].names_offset = @intCast(name_offsets.items.len);
         while (true) {
-            const rc = linux.getdents64(fd, &buffer, buffer.len);
-            if (linux.E.init(rc) != .SUCCESS or rc == 0) break;
+            const rc = linux.getdents64(fd, &buffer, @intCast(buffer.len));
+            if (linux.errno(rc) != .SUCCESS or rc == 0) break;
             var offset: usize = 0;
             while (offset < rc) {
                 const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
                 offset += entry.reclen;
                 if (entry_is_dot(entry)) continue;
-                try discover_entry(gpa, index, fd, entry, root_stat.dev);
+                try discover_entry(gpa, index, fd, entry, root_stat.mnt_id);
             }
         }
     }
@@ -302,7 +307,7 @@ fn discover_entry(
     index: usize,
     fd: i32,
     entry: *align(1) const linux.dirent64,
-    device: u64,
+    mount_id: u64,
 ) !void {
     const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.name)));
     try name_offsets.append(gpa, @intCast(names.items.len));
@@ -311,10 +316,11 @@ fn discover_entry(
     directories.items[index].names_count += 1;
 
     if (entry.type != linux.DT.DIR and entry.type != linux.DT.UNKNOWN) return;
-    var stat: linux.Stat = undefined;
-    const rc = linux.fstatat(fd, @ptrCast(&entry.name), &stat, linux.AT.SYMLINK_NOFOLLOW);
-    if (linux.E.init(rc) != .SUCCESS) return;
-    if (stat.mode & linux.S.IFMT != linux.S.IFDIR or stat.dev != device) return;
+    var stat: linux.Statx = undefined;
+    const mask: linux.STATX = .{ .TYPE = true, .MNT_ID = true };
+    const rc = linux.statx(fd, @ptrCast(&entry.name), linux.AT.SYMLINK_NOFOLLOW, mask, &stat);
+    if (linux.errno(rc) != .SUCCESS) return;
+    if (stat.mode & linux.S.IFMT != linux.S.IFDIR or stat.mnt_id != mount_id) return;
 
     const parent_offset = directories.items[index].path_offset;
     const parent_z: [*:0]const u8 = @ptrCast(paths.items[parent_offset..].ptr);
@@ -339,16 +345,15 @@ fn entry_is_dot(entry: *align(1) const linux.dirent64) bool {
     return name[1] == 0 or (name[1] == '.' and name[2] == 0);
 }
 
-fn caches_drop(gpa: std.mem.Allocator) !void {
+fn caches_drop() !void {
     const command = "sync; echo 3 > /proc/sys/vm/drop_caches";
-    const argv = [_][]const u8{ "sudo", "-n", "sh", "-c", command };
-    var child = std.process.Child.init(&argv, gpa);
-    const term = try child.spawnAndWait();
-    if (term != .Exited or term.Exited != 0) return error.CachesDropFailed;
+    var child = try std.process.spawn(io, .{ .argv = &.{ "sudo", "-n", "sh", "-c", command } });
+    const term = try child.wait(io);
+    if (term != .exited or term.exited != 0) return error.CachesDropFailed;
 }
 
 fn env_u32(name: [:0]const u8, default: u32) u32 {
-    const value = std.posix.getenv(name) orelse return default;
+    const value = environ.get(name) orelse return default;
     return std.fmt.parseInt(u32, value, 10) catch default;
 }
 

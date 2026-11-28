@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const enable_freetype = b.option(bool, "enable_freetype", "Build Freetype") orelse true;
     const use_system_zlib = b.option(bool, "freetype_use_system_zlib", "Use system zlib") orelse false;
-    const enable_brotli = b.option(bool, "freetype_enable_brotli", "Build brotli") orelse true;
+    const enable_brotli = b.option(bool, "freetype_enable_brotli", "Build brotli") orelse false;
 
     const lib_mod = b.createModule(.{
         .target = target,
@@ -16,8 +16,8 @@ pub fn build(b: *std.Build) void {
         .name = "harfbuzz",
         .root_module = lib_mod,
     });
-    lib.addCSourceFile(.{ .file = b.path("src/harfbuzz.cc") });
-    lib.linkLibCpp();
+    lib.root_module.addCSourceFile(.{ .file = b.path("src/harfbuzz.cc") });
+    lib.root_module.link_libcpp = true;
     lib.installHeadersDirectory(b.path("src"), "harfbuzz", .{
         .exclude_extensions = &.{".cc"},
     });
@@ -30,7 +30,7 @@ pub fn build(b: *std.Build) void {
             .use_system_zlib = use_system_zlib,
             .enable_brotli = enable_brotli,
         })) |dep| {
-            lib.linkLibrary(dep.artifact("freetype"));
+            lib.root_module.linkLibrary(dep.artifact("freetype"));
         }
     }
     b.installArtifact(lib);

@@ -127,7 +127,7 @@ fn exe_add(b: *std.Build, exe_name: []const u8, module_compiled: *std.Build.Modu
 
     const exe_run = b.addRunArtifact(exe);
     exe_run.step.dependOn(&exe_install.step);
-    if (b.args) |args| exe_run.addArgs(args);
+    exe_run.addPassthruArgs();
     b.step(b.fmt("run:{s}", .{exe_name}), b.fmt("Run {s}", .{exe_name})).dependOn(&exe_run.step);
     if (std.mem.eql(u8, exe_name, exe_run_default)) {
         b.step("run", b.fmt("Run {s}", .{exe_name})).dependOn(&exe_run.step);

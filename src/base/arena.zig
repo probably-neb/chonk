@@ -243,7 +243,7 @@ fn virtualalloc(reserve_size: usize) InitError![]align(page_size) u8 {
             return try posix.mmap(
                 null,
                 size,
-                posix.PROT.NONE,
+                .{},
                 .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
                 -1,
                 0,
@@ -269,7 +269,8 @@ fn virtualcommit(base: [*]align(page_size) u8, start: usize, len: usize) InitErr
         },
         else => {
             const slice: []align(page_size) u8 = @alignCast(base[start .. start + len]);
-            try posix.mprotect(slice, posix.PROT.READ | posix.PROT.WRITE);
+            const rc = std.os.linux.mprotect(slice.ptr, slice.len, .{ .READ = true, .WRITE = true });
+            if (std.os.linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
         },
     }
 }
@@ -378,7 +379,7 @@ pub const FreeList = struct {
 };
 
 const scratch_arena_count = 2;
-threadlocal var scratch_arenas: [scratch_arena_count]?Arena = .{null} ** scratch_arena_count;
+threadlocal var scratch_arenas: [scratch_arena_count]?Arena = @splat(null);
 
 /// Get a thread-local scratch arena. Pass conflicting arenas to avoid getting the same one.
 pub fn get_scratch(conflicts: []const *const Arena) Scoped {

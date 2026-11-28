@@ -1,19 +1,11 @@
 const std = @import("std");
 
 pub fn has_field_of_type(comptime T: type, comptime field_name: []const u8, comptime ExpectedType: type) bool {
-    const fields = switch (@typeInfo(T)) {
-        .@"struct" => |s| s.fields,
-        .@"union" => |u| u.fields,
+    switch (@typeInfo(T)) {
+        .@"struct", .@"union" => {},
         else => @compileError("has_field_of_type requires a struct or union type"),
-    };
-
-    inline for (fields) |field| {
-        if (std.mem.eql(u8, field.name, field_name)) {
-            return field.type == ExpectedType;
-        }
     }
-
-    return false;
+    return @hasField(T, field_name) and @FieldType(T, field_name) == ExpectedType;
 }
 
 test has_field_of_type {

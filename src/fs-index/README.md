@@ -28,8 +28,7 @@ descriptor leases. Each directory is opened with `openat2` from the root
 descriptor, using a path rebuilt from parent links, with
 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV` so the kernel enforces
 staying inside the scan, never following symlinks and never crossing mounts.
-Mount points are recognized by `stx_mnt_id`, which the Zig `Statx` struct
-folds into padding.
+Mount points are recognized by `stx_mnt_id`.
 
 Workers are spawned once at init. Between scans they sleep on a futex. During
 a scan an idle worker polls, because a queued row is usually microseconds away

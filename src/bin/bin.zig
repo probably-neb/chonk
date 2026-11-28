@@ -21,7 +21,9 @@ var row_next: ?u32 = null;
 var index: fs_index.Index = undefined;
 var listing: fs_index.Listing = undefined;
 var listing_row: u32 = fs_index.Index.row_none;
-var listing_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+var listing_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+var io: std.Io = undefined;
+var environ_map: *const std.process.Environ.Map = undefined;
 const screenWidth = 600;
 const screenHeight = 800;
 
@@ -54,7 +56,9 @@ const Page = union(enum) {
     }
 };
 
-pub fn main() anyerror!void {
+pub fn main(init: std.process.Init) anyerror!void {
+    io = init.io;
+    environ_map = init.environ_map;
     rl.setConfigFlags(.{
         .window_undecorated = true,
         .window_unfocused = true,
@@ -85,9 +89,8 @@ pub fn main() anyerror!void {
     try listing.init(alloc_state, .{ .entry_count_max = 1 << 16, .name_bytes_max = 1 << 22 });
     defer listing.deinit(alloc_state);
 
-    const args = try std.process.argsAlloc(alloc_state);
-    defer std.process.argsFree(alloc_state, args);
-    if (args.len > 1) page_next = Page.create_viewer(try alloc_state.dupeZ(u8, args[1]));
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 1) page_next = Page.create_viewer(try alloc_state.dupeSentinel(u8, args[1], 0));
 
     // Main loop
     while (!rl.windowShouldClose()) { // Detect window close button or ESC key
@@ -184,7 +187,7 @@ pub fn main() anyerror!void {
 
             const debug_text_size = 32;
 
-            rgui.setStyle(.default, .{ .default = .text_size }, debug_text_size);
+            rgui.setStyle(.default, .text_size, debug_text_size);
 
             const dbg_text = std.fmt.allocPrintSentinel(frame_arena_alloc, "FPS={: >4} | FT={: >4}ms | FILES={} | IDX={: >5}/s", .{
                 frame_rate,
@@ -202,7 +205,7 @@ pub fn main() anyerror!void {
 fn render_select(select_data: *Page.SelectData) !void {
     // FIXME: cache
     // FIXME: ensure no unessecary dupeZ in lib.get_top_level_paths
-    select_data.paths = fs_index.get_top_level_paths(frame_arena_alloc, frame_arena_alloc) catch |err| err: {
+    select_data.paths = fs_index.get_top_level_paths(frame_arena_alloc, frame_arena_alloc, io, environ_map) catch |err| err: {
         std.debug.print("ERROR: Failed to retrieve file paths: {any}\n", .{err});
         break :err &.{};
     };
@@ -268,7 +271,7 @@ fn render_select_entry(path: fs_index.TopLevelPath, path_index: usize) void {
     })({
         if (is_clicked(top_level_path_id)) {
             std.debug.print("Clicked: {s}\n", .{path.path});
-            page_next = Page.create_viewer(alloc_state.dupeZ(u8, path.path) catch unreachable);
+            page_next = Page.create_viewer(alloc_state.dupeSentinel(u8, path.path, 0) catch unreachable);
         }
         clay.UI()(.{
             .layout = .{

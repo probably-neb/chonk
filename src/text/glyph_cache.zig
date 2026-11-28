@@ -34,8 +34,8 @@ pub const GlyphCache = struct {
     atlas_w: i32,
     atlas_h: i32,
 
-    entries: std.ArrayListUnmanaged(GlyphEntry) = .{},
-    map: std.AutoHashMapUnmanaged(u64, usize) = .{},
+    entries: std.ArrayList(GlyphEntry) = .empty,
+    map: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     clear_scratch_rgba: []u8,
 
     // Row packer state

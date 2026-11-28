@@ -125,7 +125,7 @@ pub const Axis = enum(u1) {
     y = 1,
 
     pub fn other(axis: Axis) Axis {
-        return @enumFromInt(~@intFromEnum(axis));
+        return @fromBackingInt(@intCast(~@backingInt(axis)));
     }
 };
 
@@ -534,24 +534,13 @@ const stack_decls = .{
 };
 
 pub const Stacks = blk: {
-    var fields: [stack_decls.len]std.builtin.Type.StructField = undefined;
-    for (stack_decls, 0..) |decl, i| {
-        const T = decl[1];
-        const S = Stack(T);
-        fields[i] = .{
-            .name = decl[0],
-            .type = S,
-            .default_value_ptr = null,
-            .is_comptime = false,
-            .alignment = @alignOf(S),
-        };
+    var field_names: [stack_decls.len][]const u8 = undefined;
+    var field_types: [stack_decls.len]type = undefined;
+    for (stack_decls, &field_names, &field_types) |decl, *name, *field_type| {
+        name.* = decl[0];
+        field_type.* = Stack(decl[1]);
     }
-    break :blk @Type(.{ .@"struct" = .{
-        .layout = .auto,
-        .fields = &fields,
-        .decls = &.{},
-        .is_tuple = false,
-    } });
+    break :blk @Struct(.auto, null, &field_names, &field_types, &@splat(.{}));
 };
 
 fn init_stacks() Stacks {
@@ -590,7 +579,7 @@ const State = struct {
     arenas: [2]Arena = .{ Arena.zero, Arena.zero },
     arena_index: u1 = 0,
     build_index: u64 = 0,
-    box_table: [BOX_TABLE_SIZE]?*Box = .{null} ** BOX_TABLE_SIZE,
+    box_table: [BOX_TABLE_SIZE]?*Box = @splat(null),
     stacks: Stacks = undefined,
     root: ?*Box = null,
     screen_size: [2]u16 = .{ 0, 0 },

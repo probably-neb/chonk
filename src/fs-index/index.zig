@@ -60,19 +60,25 @@ pub const Flag = struct {
 pub const row_none: u32 = std.math.maxInt(u32);
 pub const name_length_max = std.math.maxInt(u8);
 pub const worker_count_max = 64;
-const path_bytes_max = std.fs.max_path_bytes;
+const path_bytes_max = std.Io.Dir.max_path_bytes;
 const depth_max = path_bytes_max / 2;
 const row_depth_max = depth_max + 1;
 const getdents_buffer_size = 64 * 1024;
 const hardlink_probe_max = 32;
 const hardlink_slot_empty: u64 = 0;
 const pending_enumerating: u32 = 1;
-const worker_stack_size = 256 * 1024;
+const worker_stack_size = 1024 * 1024 + (std.options.signal_stack_size orelse 0);
 
-const statx_mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_INO |
-    linux.STATX_SIZE | linux.STATX_BLOCKS | statx_mount_id;
+const statx_mask: linux.STATX = .{
+    .TYPE = true,
+    .MODE = true,
+    .NLINK = true,
+    .INO = true,
+    .SIZE = true,
+    .BLOCKS = true,
+    .MNT_ID = true,
+};
 const statx_flags = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
-const statx_mount_id = 0x1000;
 
 comptime {
     assert(std.math.isPowerOfTwo(getdents_buffer_size));
@@ -121,7 +127,7 @@ pub fn init(index: *Index, gpa: std.mem.Allocator, options: Options) !void {
         .workers_busy = .init(0),
         .stopping = .init(false),
     };
-    @memset(index.state, @intFromEnum(State.free));
+    @memset(index.state, @backingInt(State.free));
 
     var spawned: u32 = 0;
     errdefer index.workers_stop(spawned);
@@ -168,13 +174,13 @@ pub fn scan_start(index: *Index, path: []const u8) !void {
     const fd = try open_directory(linux.AT.FDCWD, root_path_z, 0);
     var stat: linux.Statx = undefined;
     const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, statx_mask, &stat);
-    const stat_failed = linux.E.init(rc) != .SUCCESS;
-    if (stat_failed or stat.mask & statx_mount_id == 0) {
+    const stat_failed = linux.errno(rc) != .SUCCESS;
+    if (stat_failed or !stat.mask.MNT_ID) {
         _ = linux.close(fd);
         return if (stat_failed) error.RootStatFailed else error.MountIdUnsupported;
     }
     index.root_fd = fd;
-    index.root_mount_id = statx_mount_id_get(&stat);
+    index.root_mount_id = stat.mnt_id;
     index.row_write(0, .{
         .parent = row_none,
         .name_offset = 0,
@@ -186,7 +192,7 @@ pub fn scan_start(index: *Index, path: []const u8) !void {
     assert(index.workers_busy.load(.acquire) == 0);
     index.workers_busy.store(index.worker_count, .release);
     _ = index.scan_generation.fetchAdd(1, .release);
-    std.Thread.Futex.wake(&index.scan_generation, worker_count_max);
+    futex_wake(&index.scan_generation, worker_count_max);
 }
 
 pub fn scan_wait(index: *Index) void {
@@ -194,7 +200,7 @@ pub fn scan_wait(index: *Index) void {
     while (true) {
         const busy = index.workers_busy.load(.acquire);
         if (busy == 0) break;
-        std.Thread.Futex.wait(&index.workers_busy, busy);
+        futex_wait(&index.workers_busy, busy);
     }
     _ = linux.close(index.root_fd);
     index.root_fd = -1;
@@ -206,7 +212,7 @@ pub fn scan_cancel(index: *Index) void {
 
 pub fn row_state(index: *const Index, row: u32) State {
     assert(row < index.row_count_used());
-    return @enumFromInt(@atomicLoad(u8, &index.state[row], .acquire));
+    return @fromBackingInt(@intCast(@atomicLoad(u8, &index.state[row], .acquire)));
 }
 
 pub fn row_name(index: *const Index, row: u32) []const u8 {
@@ -225,7 +231,7 @@ pub fn row_count_used(index: *const Index) u32 {
 }
 
 fn reset(index: *Index) void {
-    @memset(index.state[0..index.row_count_used()], @intFromEnum(State.free));
+    @memset(index.state[0..index.row_count_used()], @backingInt(State.free));
     @memset(index.hardlink_keys, 0);
     index.row_count.store(0, .release);
     index.row_cursor.store(0, .release);
@@ -242,7 +248,7 @@ fn workers_stop(index: *Index, count: u32) void {
     assert(index.workers_busy.load(.acquire) == 0);
     index.stopping.store(true, .release);
     _ = index.scan_generation.fetchAdd(1, .release);
-    std.Thread.Futex.wake(&index.scan_generation, worker_count_max);
+    futex_wake(&index.scan_generation, worker_count_max);
     for (index.workers[0..count]) |worker| worker.join();
 }
 
@@ -255,7 +261,7 @@ const RowInit = struct {
 
 fn row_write(index: *Index, row: u32, init_values: RowInit) void {
     assert(row < index.state.len);
-    assert(@atomicLoad(u8, &index.state[row], .acquire) == @intFromEnum(State.free));
+    assert(@atomicLoad(u8, &index.state[row], .acquire) == @backingInt(State.free));
 
     index.parent[row] = init_values.parent;
     index.first_child[row] = row_none;
@@ -267,7 +273,7 @@ fn row_write(index: *Index, row: u32, init_values: RowInit) void {
     index.size_bytes[row] = 0;
     index.size_blocks[row] = init_values.size_blocks;
     index.entry_count[row] = 0;
-    @atomicStore(u8, &index.state[row], @intFromEnum(State.queued), .release);
+    @atomicStore(u8, &index.state[row], @backingInt(State.queued), .release);
 }
 
 const Worker = struct {
@@ -285,13 +291,13 @@ fn worker_main(index: *Index) void {
                 generation_seen = generation;
                 break;
             }
-            std.Thread.Futex.wait(&index.scan_generation, generation);
+            futex_wait(&index.scan_generation, generation);
         }
         if (index.stopping.load(.acquire)) return;
 
         index.worker_scan(&worker);
         if (index.workers_busy.fetchSub(1, .acq_rel) == 1) {
-            std.Thread.Futex.wake(&index.workers_busy, 1);
+            futex_wake(&index.workers_busy, 1);
         }
     }
 }
@@ -312,14 +318,14 @@ fn worker_wait_queued(index: *Index, row: u32) bool {
     while (true) {
         const state_row = @atomicLoad(u8, &index.state[row], .acquire);
         const state_root = @atomicLoad(u8, &index.state[0], .acquire);
-        if (state_row == @intFromEnum(State.queued)) return true;
-        if (state_root == @intFromEnum(State.complete)) return false;
+        if (state_row == @backingInt(State.queued)) return true;
+        if (state_root == @backingInt(State.complete)) return false;
         if (index.cancelled.load(.acquire)) return false;
         spins += 1;
         if (spins < 128) {
             std.atomic.spinLoopHint();
         } else {
-            std.Thread.sleep(20 * std.time.ns_per_us);
+            sleep_ns(20 * std.time.ns_per_us);
         }
     }
 }
@@ -332,7 +338,7 @@ const Totals = struct {
 
 fn worker_scan_directory(index: *Index, worker: *Worker, row: u32) void {
     assert(row < index.row_count_used());
-    assert(@atomicLoad(u8, &index.state[row], .acquire) == @intFromEnum(State.queued));
+    assert(@atomicLoad(u8, &index.state[row], .acquire) == @backingInt(State.queued));
 
     var totals: Totals = .{};
     const fd = index.worker_open_row(worker, row) orelse {
@@ -343,8 +349,8 @@ fn worker_scan_directory(index: *Index, worker: *Worker, row: u32) void {
 
     while (true) {
         if (index.cancelled.load(.acquire)) break;
-        const rc = linux.getdents64(fd, &worker.getdents_buffer, worker.getdents_buffer.len);
-        if (linux.E.init(rc) != .SUCCESS) {
+        const rc = linux.getdents64(fd, &worker.getdents_buffer, @intCast(worker.getdents_buffer.len));
+        if (linux.errno(rc) != .SUCCESS) {
             index.flag_set(row, Flag.open_failed);
             break;
         }
@@ -367,7 +373,7 @@ fn worker_scan_entries(index: *Index, row: u32, fd: i32, buffer: []const u8, tot
 
         var stat: linux.Statx = undefined;
         const rc = linux.statx(fd, name.ptr, statx_flags, statx_mask, &stat);
-        switch (linux.E.init(rc)) {
+        switch (linux.errno(rc)) {
             .SUCCESS => {},
             .NOENT => continue,
             else => {
@@ -375,7 +381,7 @@ fn worker_scan_entries(index: *Index, row: u32, fd: i32, buffer: []const u8, tot
                 continue;
             },
         }
-        if (statx_mount_id_get(&stat) != index.root_mount_id) continue;
+        if (stat.mnt_id != index.root_mount_id) continue;
 
         totals.entry_count += 1;
         if (stat.mode & linux.S.IFMT == linux.S.IFDIR) {
@@ -452,7 +458,7 @@ fn row_complete_one(index: *Index, row_first: u32) void {
         assert(pending_before > 0);
         if (pending_before > 1) return;
 
-        @atomicStore(u8, &index.state[row], @intFromEnum(State.complete), .release);
+        @atomicStore(u8, &index.state[row], @backingInt(State.complete), .release);
         const parent = index.parent[row];
         if (parent == row_none) {
             assert(row == 0);
@@ -492,7 +498,7 @@ pub fn row_path(index: *const Index, row: u32, base: PathBase, buffer: []u8) ?[:
         buffer[root.len] = 0;
         return buffer[0..root.len :0];
     }
-    const prefix = if (base == .absolute) std.mem.trimRight(u8, index.root_path(), "/") else "";
+    const prefix = if (base == .absolute) std.mem.trimEnd(u8, index.root_path(), "/") else "";
 
     var length: usize = prefix.len;
     var depth: u32 = 0;
@@ -581,7 +587,7 @@ fn open_directory(dir_fd: i32, path: [*:0]const u8, resolve: u64) !i32 {
         @intFromPtr(&how),
         @sizeOf(OpenHow),
     );
-    return switch (linux.E.init(rc)) {
+    return switch (linux.errno(rc)) {
         .SUCCESS => @intCast(rc),
         .ACCES, .PERM => error.AccessDenied,
         .NOENT => error.FileNotFound,
@@ -592,8 +598,20 @@ fn open_directory(dir_fd: i32, path: [*:0]const u8, resolve: u64) !i32 {
     };
 }
 
-fn statx_mount_id_get(stat: *const linux.Statx) u64 {
-    return stat.__pad2[0];
+fn futex_wait(value: *const std.atomic.Value(u32), expected: u32) void {
+    _ = linux.futex_4arg(&value.raw, .{ .cmd = .WAIT, .private = true }, expected, null);
+}
+
+fn futex_wake(value: *const std.atomic.Value(u32), waiters_max: u32) void {
+    _ = linux.futex_3arg(&value.raw, .{ .cmd = .WAKE, .private = true }, waiters_max);
+}
+
+fn sleep_ns(duration_ns: u64) void {
+    const duration: linux.timespec = .{
+        .sec = @intCast(duration_ns / std.time.ns_per_s),
+        .nsec = @intCast(duration_ns % std.time.ns_per_s),
+    };
+    _ = linux.nanosleep(&duration, null);
 }
 
 fn name_is_dot(name: []const u8) bool {
@@ -602,11 +620,8 @@ fn name_is_dot(name: []const u8) bool {
     return false;
 }
 
-comptime {
-    assert(@offsetOf(linux.Statx, "__pad2") == 0x90);
-}
-
 const testing = std.testing;
+const io = testing.io;
 
 const test_options: Options = .{
     .row_count_max = 1024,
@@ -615,38 +630,38 @@ const test_options: Options = .{
     .worker_count = 4,
 };
 
-fn test_tree_create(dir: std.fs.Dir) !void {
-    try dir.makePath("a/b/c");
-    try dir.makePath("empty");
-    try dir.makePath("wide");
-    try dir.writeFile(.{ .sub_path = "a/one", .data = "1" });
-    try dir.writeFile(.{ .sub_path = "a/b/two", .data = "22" });
-    try dir.writeFile(.{ .sub_path = "a/b/c/big", .data = "x" ** 20_000 });
-    try dir.symLink("a/b/c/big", "link", .{});
-    try std.posix.linkat(dir.fd, "a/b/c/big", dir.fd, "big-hardlink", 0);
+fn test_tree_create(dir: std.Io.Dir) !void {
+    try dir.createDirPath(io, "a/b/c");
+    try dir.createDirPath(io, "empty");
+    try dir.createDirPath(io, "wide");
+    try dir.writeFile(io, .{ .sub_path = "a/one", .data = "1" });
+    try dir.writeFile(io, .{ .sub_path = "a/b/two", .data = "22" });
+    try dir.writeFile(io, .{ .sub_path = "a/b/c/big", .data = &@as([20_000]u8, @splat('x')) });
+    try dir.symLink(io, "a/b/c/big", "link", .{});
+    try dir.hardLink("a/b/c/big", dir, "big-hardlink", io, .{});
 
-    var wide = try dir.openDir("wide", .{});
-    defer wide.close();
+    var wide = try dir.openDir(io, "wide", .{});
+    defer wide.close(io);
     var name_buffer: [64]u8 = undefined;
     for (0..3000) |file_index| {
         const name = try std.fmt.bufPrint(&name_buffer, "file-with-a-long-name-{d}", .{file_index});
-        try wide.writeFile(.{ .sub_path = name, .data = "" });
+        try wide.writeFile(io, .{ .sub_path = name, .data = "" });
     }
 }
 
-fn test_reference_totals(dir: std.fs.Dir) !Totals {
+fn test_reference_totals(dir: std.Io.Dir) !Totals {
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(testing.allocator);
 
     var root_stat: linux.Statx = undefined;
-    try testing.expect(linux.statx(dir.fd, "", linux.AT.EMPTY_PATH, statx_mask, &root_stat) == 0);
+    try testing.expect(linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, statx_mask, &root_stat) == 0);
     var totals: Totals = .{ .size_blocks = root_stat.blocks };
 
     var walker = try dir.walk(testing.allocator);
     defer walker.deinit();
-    while (try walker.next()) |entry| {
+    while (try walker.next(io)) |entry| {
         var stat: linux.Statx = undefined;
-        const rc = linux.statx(entry.dir.fd, entry.basename, statx_flags, statx_mask, &stat);
+        const rc = linux.statx(entry.dir.handle, entry.basename, statx_flags, statx_mask, &stat);
         try testing.expect(rc == 0);
         totals.entry_count += 1;
         const is_directory = stat.mode & linux.S.IFMT == linux.S.IFDIR;
@@ -669,7 +684,7 @@ test "scan totals match an independent reference walk" {
     var temp = testing.tmpDir(.{ .iterate = true });
     defer temp.cleanup();
     try test_tree_create(temp.dir);
-    const root = try temp.dir.realpathAlloc(testing.allocator, ".");
+    const root = try temp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
 
     var index: Index = undefined;
@@ -695,7 +710,7 @@ test "scan rows form a tree whose totals add up" {
     var temp = testing.tmpDir(.{ .iterate = true });
     defer temp.cleanup();
     try test_tree_create(temp.dir);
-    const root = try temp.dir.realpathAlloc(testing.allocator, ".");
+    const root = try temp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
 
     var index: Index = undefined;
@@ -724,7 +739,7 @@ test "scan past the row budget completes and marks dropped subtrees" {
     var temp = testing.tmpDir(.{ .iterate = true });
     defer temp.cleanup();
     try test_tree_create(temp.dir);
-    const root = try temp.dir.realpathAlloc(testing.allocator, ".");
+    const root = try temp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
 
     var options = test_options;
@@ -747,7 +762,7 @@ test "scan cancellation stops the workers" {
     var temp = testing.tmpDir(.{ .iterate = true });
     defer temp.cleanup();
     try test_tree_create(temp.dir);
-    const root = try temp.dir.realpathAlloc(testing.allocator, ".");
+    const root = try temp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
 
     var index: Index = undefined;
@@ -776,7 +791,7 @@ test "row paths rebuild relative and absolute paths from parent links" {
     var temp = testing.tmpDir(.{ .iterate = true });
     defer temp.cleanup();
     try test_tree_create(temp.dir);
-    const root = try temp.dir.realpathAlloc(testing.allocator, ".");
+    const root = try temp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
 
     var index: Index = undefined;
@@ -801,16 +816,16 @@ test "row paths rebuild relative and absolute paths from parent links" {
 test "scan of a chain deeper than any openable path completes" {
     var temp = testing.tmpDir(.{ .iterate = true });
     defer temp.cleanup();
-    var dir = try temp.dir.openDir(".", .{});
+    var dir = try temp.dir.openDir(io, ".", .{});
     var level: u32 = 0;
     while (level < depth_max + 1) : (level += 1) {
-        try dir.makeDir("a");
-        const next = try dir.openDir("a", .{});
-        dir.close();
+        try dir.createDir(io, "a", .default_dir);
+        const next = try dir.openDir(io, "a", .{});
+        dir.close(io);
         dir = next;
     }
-    dir.close();
-    const root = try temp.dir.realpathAlloc(testing.allocator, ".");
+    dir.close(io);
+    const root = try temp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
 
     var options = test_options;

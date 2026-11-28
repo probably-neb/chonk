@@ -1,5 +1,6 @@
 .{
-    .name = "mach_freetype",
+    .fingerprint = 0x9ab3600042ee2e4b,
+    .name = .mach_freetype,
     .version = "0.0.0",
     .paths = .{
         "deps",

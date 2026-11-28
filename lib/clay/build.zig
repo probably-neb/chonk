@@ -22,9 +22,9 @@ pub fn build(b: *B) void {
         });
 
         const clay_dep = b.dependency("clay", .{});
-        clay_lib.addIncludePath(clay_dep.path(""));
+        clay_lib.root_module.addIncludePath(clay_dep.path(""));
 
-        clay_lib.addCSourceFile(.{
+        clay_lib.root_module.addCSourceFile(.{
             .file = b.addWriteFiles().add("clay.c",
                 \\#define CLAY_IMPLEMENTATION
                 \\#include<clay.h>

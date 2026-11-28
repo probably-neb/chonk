@@ -1,14 +1,4 @@
-pub const c = @cImport({
-    @cInclude("freetype/ftadvanc.h");
-    @cInclude("freetype/ftbbox.h");
-    @cInclude("freetype/ftbitmap.h");
-    @cInclude("freetype/ftcolor.h");
-    @cInclude("freetype/ftlcdfil.h");
-    @cInclude("freetype/ftsizes.h");
-    @cInclude("freetype/ftstroke.h");
-    @cInclude("freetype/fttrigon.h");
-    @cInclude("freetype/ftsynth.h");
-});
+pub const c = @import("freetype_c");
 
 pub const Affine23 = c.FT_Affine23;
 pub const BBox = c.FT_BBox;

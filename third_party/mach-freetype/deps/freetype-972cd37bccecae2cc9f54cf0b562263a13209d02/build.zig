@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const use_system_zlib = b.option(bool, "use_system_zlib", "Use system zlib") orelse false;
-    const enable_brotli = b.option(bool, "enable_brotli", "Build Brotli") orelse true;
+    const enable_brotli = b.option(bool, "enable_brotli", "Build Brotli") orelse false;
 
     const lib_mod = b.createModule(.{
         .target = target,
@@ -17,8 +17,8 @@ pub fn build(b: *std.Build) void {
         .name = "freetype",
         .root_module = lib_mod,
     });
-    lib.linkLibC();
-    lib.addIncludePath(b.path("include"));
+    lib.root_module.link_libc = true;
+    lib.root_module.addIncludePath(b.path("include"));
     lib.root_module.addCMacro("FT2_BUILD_LIBRARY", "1");
 
     if (use_system_zlib) {
@@ -30,12 +30,12 @@ pub fn build(b: *std.Build) void {
         if (b.lazyDependency("brotli", .{
             .target = target,
             .optimize = optimize,
-        })) |dep| lib.linkLibrary(dep.artifact("brotli"));
+        })) |dep| lib.root_module.linkLibrary(dep.artifact("brotli"));
     }
 
     lib.root_module.addCMacro("HAVE_UNISTD_H", "1");
-    lib.addCSourceFiles(.{ .files = &sources, .flags = &.{} });
-    if (target.result.os.tag == .macos) lib.addCSourceFile(.{
+    lib.root_module.addCSourceFiles(.{ .files = &sources, .flags = &.{} });
+    if (target.result.os.tag == .macos) lib.root_module.addCSourceFile(.{
         .file = b.path("src/base/ftmac.c"),
         .flags = &.{},
     });

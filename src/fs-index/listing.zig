@@ -32,8 +32,7 @@ pub const Status = enum(u8) { empty, complete, open_failed, read_failed };
 
 const getdents_buffer_size = 64 * 1024;
 const statx_flags = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
-const statx_mask = linux.STATX_TYPE | linux.STATX_SIZE | linux.STATX_BLOCKS | statx_mount_id;
-const statx_mount_id = 0x1000;
+const statx_mask: linux.STATX = .{ .TYPE = true, .SIZE = true, .BLOCKS = true, .MNT_ID = true };
 
 pub const Options = struct {
     entry_count_max: u32,
@@ -73,7 +72,7 @@ pub fn read(listing: *Listing, path: [*:0]const u8) void {
         .CLOEXEC = true,
     };
     const open_rc = linux.open(path, open_flags, 0);
-    if (linux.E.init(open_rc) != .SUCCESS) {
+    if (linux.errno(open_rc) != .SUCCESS) {
         listing.status = .open_failed;
         return;
     }
@@ -82,16 +81,16 @@ pub fn read(listing: *Listing, path: [*:0]const u8) void {
 
     var directory_stat: linux.Statx = undefined;
     const stat_rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, statx_mask, &directory_stat);
-    if (linux.E.init(stat_rc) != .SUCCESS) {
+    if (linux.errno(stat_rc) != .SUCCESS) {
         listing.status = .read_failed;
         return;
     }
-    const mount_id = directory_stat.__pad2[0];
+    const mount_id = directory_stat.mnt_id;
 
     listing.status = .complete;
     while (true) {
-        const rc = linux.getdents64(fd, listing.getdents_buffer.ptr, listing.getdents_buffer.len);
-        if (linux.E.init(rc) != .SUCCESS) {
+        const rc = linux.getdents64(fd, listing.getdents_buffer.ptr, @intCast(listing.getdents_buffer.len));
+        if (linux.errno(rc) != .SUCCESS) {
             listing.status = .read_failed;
             return;
         }
@@ -116,7 +115,7 @@ fn read_entries(listing: *Listing, fd: i32, mount_id: u64, buffer: []const u8) v
         var stat: linux.Statx = undefined;
         if (linux.statx(fd, name.ptr, statx_flags, statx_mask, &stat) != 0) continue;
         if (stat.mode & linux.S.IFMT == linux.S.IFDIR) continue;
-        if (stat.__pad2[0] != mount_id) continue;
+        if (stat.mnt_id != mount_id) continue;
         listing.read_entry_add(name, &stat);
     }
     assert(offset == buffer.len);
@@ -155,23 +154,22 @@ pub fn entry_name(listing: *const Listing, entry: *const Entry) []const u8 {
 }
 
 const testing = std.testing;
+const io = testing.io;
 
 test "read lists files, skips directories, and folds overflow into rest" {
     var temp = testing.tmpDir(.{});
     defer temp.cleanup();
-    try temp.dir.makePath("subdir");
-    try temp.dir.writeFile(.{ .sub_path = "small", .data = "1" });
-    try temp.dir.writeFile(.{ .sub_path = "large", .data = "x" ** 10_000 });
-    try temp.dir.symLink("large", "link", .{});
-    const path = try temp.dir.realpathAlloc(testing.allocator, ".");
+    try temp.dir.createDirPath(io, "subdir");
+    try temp.dir.writeFile(io, .{ .sub_path = "small", .data = "1" });
+    try temp.dir.writeFile(io, .{ .sub_path = "large", .data = &@as([10_000]u8, @splat('x')) });
+    try temp.dir.symLink(io, "large", "link", .{});
+    const path = try temp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(path);
-    const path_z = try testing.allocator.dupeZ(u8, path);
-    defer testing.allocator.free(path_z);
 
     var listing: Listing = undefined;
     try listing.init(testing.allocator, .{ .entry_count_max = 8, .name_bytes_max = 256 });
     defer listing.deinit(testing.allocator);
-    listing.read(path_z);
+    listing.read(path);
 
     try testing.expectEqual(Status.complete, listing.status);
     try testing.expectEqual(@as(u32, 3), listing.entry_count);
@@ -188,7 +186,7 @@ test "read lists files, skips directories, and folds overflow into rest" {
     var small: Listing = undefined;
     try small.init(testing.allocator, .{ .entry_count_max = 1, .name_bytes_max = 256 });
     defer small.deinit(testing.allocator);
-    small.read(path_z);
+    small.read(path);
     try testing.expectEqual(@as(u32, 1), small.entry_count);
     try testing.expectEqual(@as(u64, 2), small.rest.count);
     try testing.expectEqual(bytes_total, small.entries[0].size_bytes + small.rest.size_bytes);
