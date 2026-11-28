@@ -1,6 +1,6 @@
 # Scan benchmarks
 
-Two tools, built with `zig build bench-index bench-floor -Doptimize=ReleaseFast`:
+Two tools, built into `zig-out/bin` by `zig build -Doptimize=ReleaseFast`:
 
 - `bench-floor <path> <runs> <modes> <threads>` measures the physical floor:
   only the kernel work a VFS disk usage scan cannot avoid (open, getdents64,
