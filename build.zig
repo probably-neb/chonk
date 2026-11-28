@@ -9,7 +9,13 @@ const Module = struct {
 
 const modules = [_]Module{
     .{ .name = "fs-index", .imports = &.{} },
-    .{ .name = "text", .imports = &.{ "freetype", "harfbuzz", "raylib", "FiraSans-Regular.ttf" } },
+    .{ .name = "text", .imports = &.{
+        "freetype",
+        "harfbuzz",
+        "raylib",
+        "FiraSans-Regular.ttf",
+        "Fredoka-SemiBold.ttf",
+    } },
     .{ .name = "ui", .imports = &.{ "raylib", "text" } },
     .{ .name = "bin", .exe = "chonk", .imports = &.{ "fs-index", "raylib", "text", "ui" } },
     .{
@@ -20,6 +26,8 @@ const modules = [_]Module{
     },
     .{ .name = "bench-floor", .root = "bench/floor.zig", .exe = "bench-floor", .imports = &.{} },
 };
+
+const fonts = [_][]const u8{ "FiraSans-Regular.ttf", "Fredoka-SemiBold.ttf" };
 
 const exe_run_default = "chonk";
 
@@ -78,17 +86,18 @@ fn dependencies_register(
         .optimize = optimize,
         .enable_brotli = false,
     });
-    const font = b.createModule(.{
-        .root_source_file = b.path("src/assets/fonts/FiraSans-Regular.ttf"),
-    });
-
     const entries = [_]struct { []const u8, *std.Build.Module }{
         .{ "raylib", raylib.module("raylib") },
         .{ "freetype", freetype.module("mach-freetype") },
         .{ "harfbuzz", freetype.module("mach-harfbuzz") },
-        .{ "FiraSans-Regular.ttf", font },
     };
     for (entries) |entry| registry.put(b.allocator, entry[0], entry[1]) catch @panic("OOM");
+    for (fonts) |font| {
+        const module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/assets/fonts/{s}", .{font})),
+        });
+        registry.put(b.allocator, font, module) catch @panic("OOM");
+    }
 }
 
 fn tests_add(

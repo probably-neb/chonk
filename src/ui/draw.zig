@@ -33,7 +33,7 @@ pub fn draw(root: *ui.Box) void {
         if (box.rect.intersect(box.clip_rect).is_empty()) continue;
         scissor.set(box.clip_rect);
         if (box.flags.draw_background) background_draw(box);
-        if (box.flags.draw_treemap) treemap.draw(box.treemap_sizes, box.treemap_names, box.rect);
+        if (box.flags.draw_treemap) treemap.draw(box);
         if (box.flags.draw_border) border_draw(box);
         if (box.flags.draw_text and box.display_string.len > 0) {
             scissor.set(box.rect.intersect(box.clip_rect));
@@ -119,6 +119,7 @@ fn text_draw(box: *const ui.Box) void {
     const free_y = @as(f32, @floatFromInt(box.rect.h)) - box.text_size_px[1];
     const y = @as(f32, @floatFromInt(box.rect.y)) + free_y / 2;
     text.font_system.draw_text(
+        box.font_face,
         box.display_string,
         .{ .x = @round(x), .y = @round(y) },
         box.font_size_px,

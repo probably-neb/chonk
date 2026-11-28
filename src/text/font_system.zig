@@ -6,34 +6,67 @@ const harfbuzz = @import("harfbuzz");
 const glyph_cache = @import("glyph_cache.zig");
 const glyph_side_max_px = glyph_cache.glyph_side_max_px;
 
-const embedded_font_bytes = @embedFile("FiraSans-Regular.ttf");
-
 pub const pixel_size_max = 512;
+
+pub const Face = enum(u8) {
+    body,
+    display,
+
+    fn bytes(face: Face) []const u8 {
+        return switch (face) {
+            .body => @embedFile("FiraSans-Regular.ttf"),
+            .display => @embedFile("Fredoka-SemiBold.ttf"),
+        };
+    }
+};
+
+const face_count = std.enums.values(Face).len;
+
+const FaceState = struct {
+    ft_face: freetype.Face,
+    hb_font: harfbuzz.Font,
+    pixel_size_current: u16,
+
+    fn init(ft_library: freetype.Library, face: Face, pixel_size: u16) !FaceState {
+        const ft_face = try ft_library.createFaceMemory(face.bytes(), 0);
+        errdefer ft_face.deinit();
+        try ft_face.setPixelSizes(0, pixel_size);
+        const hb_font = harfbuzz.Font.fromFreetypeFace(ft_face);
+        hb_font.freetypeFaceChanged();
+        return .{ .ft_face = ft_face, .hb_font = hb_font, .pixel_size_current = pixel_size };
+    }
+
+    fn deinit(state: *FaceState) void {
+        state.hb_font.deinit();
+        state.ft_face.deinit();
+        state.* = undefined;
+    }
+};
 
 pub const FontSystem = struct {
     ft_library: freetype.Library,
-    ft_face: freetype.Face,
-    hb_font: harfbuzz.Font,
+    faces: [face_count]FaceState,
     shape_buffer: harfbuzz.Buffer,
     cache: glyph_cache.GlyphCache,
     alpha_scratch: []u8,
-    pixel_size_current: u32,
 
     pub fn init(
         gpa: std.mem.Allocator,
-        pixel_size_default: u32,
+        pixel_size_default: u16,
         atlas_side_px: i32,
         glyph_count_max: u32,
     ) !FontSystem {
         assert(pixel_size_default > 0 and pixel_size_default <= pixel_size_max);
         const ft_library = try freetype.Library.init();
         errdefer ft_library.deinit();
-        const ft_face = try ft_library.createFaceMemory(embedded_font_bytes, 0);
-        errdefer ft_face.deinit();
-        try ft_face.setPixelSizes(0, pixel_size_default);
-        const hb_font = harfbuzz.Font.fromFreetypeFace(ft_face);
-        errdefer hb_font.deinit();
-        hb_font.freetypeFaceChanged();
+        var faces: [face_count]FaceState = undefined;
+        var faces_ready: usize = 0;
+        errdefer for (faces[0..faces_ready]) |*state| state.deinit();
+        for (&faces, 0..) |*state, face_index| {
+            const face: Face = @fromBackingInt(@intCast(face_index));
+            state.* = try FaceState.init(ft_library, face, pixel_size_default);
+            faces_ready += 1;
+        }
         const shape_buffer = harfbuzz.Buffer.init() orelse return error.OutOfMemory;
         errdefer shape_buffer.deinit();
         var cache = try glyph_cache.GlyphCache.init(gpa, atlas_side_px, glyph_count_max);
@@ -42,12 +75,10 @@ pub const FontSystem = struct {
 
         return .{
             .ft_library = ft_library,
-            .ft_face = ft_face,
-            .hb_font = hb_font,
+            .faces = faces,
             .shape_buffer = shape_buffer,
             .cache = cache,
             .alpha_scratch = alpha_scratch,
-            .pixel_size_current = pixel_size_default,
         };
     }
 
@@ -55,48 +86,50 @@ pub const FontSystem = struct {
         gpa.free(font_system.alpha_scratch);
         font_system.cache.deinit(gpa);
         font_system.shape_buffer.deinit();
-        font_system.hb_font.deinit();
-        font_system.ft_face.deinit();
+        for (&font_system.faces) |*state| state.deinit();
         font_system.ft_library.deinit();
         font_system.* = undefined;
     }
 
-    fn shape(font_system: *FontSystem, text: []const u8, font_size_px: f32) ?u32 {
+    fn shape(font_system: *FontSystem, face: Face, text: []const u8, font_size_px: f32) ?u16 {
         assert(text.len > 0);
         const pixel_size = pixel_size_from_float(font_size_px) orelse return null;
-        if (pixel_size != font_system.pixel_size_current) {
-            font_system.ft_face.setPixelSizes(0, pixel_size) catch return null;
-            font_system.hb_font.freetypeFaceChanged();
-            font_system.pixel_size_current = pixel_size;
+        const state = &font_system.faces[@backingInt(face)];
+        if (pixel_size != state.pixel_size_current) {
+            state.ft_face.setPixelSizes(0, pixel_size) catch return null;
+            state.hb_font.freetypeFaceChanged();
+            state.pixel_size_current = pixel_size;
         }
         font_system.shape_buffer.reset();
         font_system.shape_buffer.addUTF8(text, 0, null);
         font_system.shape_buffer.guessSegmentProps();
-        font_system.hb_font.shape(font_system.shape_buffer, null);
+        state.hb_font.shape(font_system.shape_buffer, null);
         return pixel_size;
     }
 
     pub fn measure_text(
         font_system: *FontSystem,
+        face: Face,
         text: []const u8,
         font_size_px: f32,
         spacing_px: f32,
     ) [2]f32 {
         if (text.len == 0) return .{ 0, 0 };
-        _ = font_system.shape(text, font_size_px) orelse return .{ 0, 0 };
+        _ = font_system.shape(face, text, font_size_px) orelse return .{ 0, 0 };
         const positions = font_system.shape_buffer.getGlyphPositions() orelse return .{ 0, 0 };
         var pen_x: f32 = 0;
         for (positions, 0..) |position, index| {
             pen_x += f26_6_to_f32(position.x_advance);
             if (index + 1 < positions.len) pen_x += spacing_px;
         }
-        const metrics = font_system.ft_face.size().metrics();
+        const metrics = font_system.faces[@backingInt(face)].ft_face.size().metrics();
         const height = f26_6_to_f32(@intCast(metrics.ascender - metrics.descender));
         return .{ @max(pen_x, 0), @max(height, 0) };
     }
 
     pub fn draw_text(
         font_system: *FontSystem,
+        face: Face,
         text: []const u8,
         position: rl.Vector2,
         font_size_px: f32,
@@ -104,18 +137,23 @@ pub const FontSystem = struct {
         color: rl.Color,
     ) void {
         if (text.len == 0) return;
-        const pixel_size = font_system.shape(text, font_size_px) orelse return;
+        const pixel_size = font_system.shape(face, text, font_size_px) orelse return;
         const infos = font_system.shape_buffer.getGlyphInfos();
         const positions = font_system.shape_buffer.getGlyphPositions() orelse return;
         assert(infos.len == positions.len);
-        const metrics = font_system.ft_face.size().metrics();
+        const metrics = font_system.faces[@backingInt(face)].ft_face.size().metrics();
         const baseline_y = position.y + f26_6_to_f32(@intCast(metrics.ascender));
 
         rl.beginBlendMode(.alpha);
         defer rl.endBlendMode();
         var pen_x = position.x;
         for (infos, positions, 0..) |info, glyph_position, index| {
-            if (font_system.glyph_get(info.codepoint, pixel_size)) |entry| {
+            const key: glyph_cache.GlyphKey = .{
+                .glyph_id = info.codepoint,
+                .pixel_size = pixel_size,
+                .face = @backingInt(face),
+            };
+            if (font_system.glyph_get(key)) |entry| {
                 if (entry.w > 0 and entry.h > 0) {
                     const bearing_x: f32 = @floatFromInt(entry.bearing_x);
                     const bearing_y: f32 = @floatFromInt(entry.bearing_y);
@@ -131,10 +169,8 @@ pub const FontSystem = struct {
 
     fn glyph_get(
         font_system: *FontSystem,
-        glyph_id: u32,
-        pixel_size: u32,
+        key: glyph_cache.GlyphKey,
     ) ?*const glyph_cache.GlyphEntry {
-        const key: glyph_cache.GlyphKey = .{ .glyph_id = glyph_id, .pixel_size = pixel_size };
         if (font_system.cache.lookup(key)) |entry| return entry;
         return font_system.glyph_rasterize(key);
     }
@@ -143,9 +179,10 @@ pub const FontSystem = struct {
         font_system: *FontSystem,
         key: glyph_cache.GlyphKey,
     ) ?*const glyph_cache.GlyphEntry {
-        assert(key.pixel_size == font_system.pixel_size_current);
-        font_system.ft_face.loadGlyph(key.glyph_id, .{}) catch return null;
-        const slot = font_system.ft_face.glyph();
+        const ft_face = font_system.faces[key.face].ft_face;
+        assert(key.pixel_size == font_system.faces[key.face].pixel_size_current);
+        ft_face.loadGlyph(key.glyph_id, .{}) catch return null;
+        const slot = ft_face.glyph();
         slot.render(.normal) catch return null;
         const bitmap = slot.bitmap();
         var width: i32 = @intCast(bitmap.width());
@@ -231,7 +268,7 @@ fn pixel_alpha(row: []const u8, column: usize, bits_per_pixel: usize, levels: u8
     return @intCast(@as(u16, level) * 255 / levels);
 }
 
-fn pixel_size_from_float(font_size_px: f32) ?u32 {
+fn pixel_size_from_float(font_size_px: f32) ?u16 {
     if (!std.math.isFinite(font_size_px) or font_size_px <= 0) return null;
     return @intFromFloat(std.math.clamp(@round(font_size_px), 1, pixel_size_max));
 }

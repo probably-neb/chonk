@@ -6,6 +6,7 @@ pub const interaction = @import("interaction.zig");
 pub const draw = @import("draw.zig").draw;
 pub const treemap = @import("treemap.zig");
 pub const input = @import("input.zig");
+pub const Face = @import("text").Face;
 
 pub const BoxKey = enum(u64) {
     none = 0,
@@ -213,18 +214,28 @@ pub const Color = struct {
 
     pub fn lerp(a: Color, b: Color, t: f32) Color {
         assert(t >= 0 and t <= 1);
+        const alpha_a: f32 = @floatFromInt(a.a);
+        const alpha_b: f32 = @floatFromInt(b.a);
+        const alpha = alpha_a + (alpha_b - alpha_a) * t;
+        if (alpha == 0) return .transparent;
         return .{
-            .r = lerp_channel(a.r, b.r, t),
-            .g = lerp_channel(a.g, b.g, t),
-            .b = lerp_channel(a.b, b.b, t),
-            .a = lerp_channel(a.a, b.a, t),
+            .r = lerp_channel(a.r, alpha_a, b.r, alpha_b, t, alpha),
+            .g = lerp_channel(a.g, alpha_a, b.g, alpha_b, t, alpha),
+            .b = lerp_channel(a.b, alpha_a, b.b, alpha_b, t, alpha),
+            .a = @intFromFloat(@round(alpha)),
         };
     }
 
-    fn lerp_channel(a: u8, b: u8, t: f32) u8 {
-        const a_float: f32 = @floatFromInt(a);
-        const b_float: f32 = @floatFromInt(b);
-        return @intFromFloat(@round(a_float + (b_float - a_float) * t));
+    fn lerp_channel(a: u8, alpha_a: f32, b: u8, alpha_b: f32, t: f32, alpha: f32) u8 {
+        assert(alpha > 0);
+        const premultiplied_a = @as(f32, @floatFromInt(a)) * alpha_a;
+        const premultiplied_b = @as(f32, @floatFromInt(b)) * alpha_b;
+        const premultiplied = premultiplied_a + (premultiplied_b - premultiplied_a) * t;
+        return @intFromFloat(std.math.clamp(@round(premultiplied / alpha), 0, 255));
+    }
+
+    pub fn alpha_set(color: Color, alpha: u8) Color {
+        return .{ .r = color.r, .g = color.g, .b = color.b, .a = alpha };
     }
 
     pub fn eql(a: Color, b: Color) bool {
@@ -248,6 +259,7 @@ pub const Box = struct {
     display_string: []const u8 = "",
     text_align: Align = .start,
     text_size_px: [2]f32 = .{ 0, 0 },
+    font_face: Face = .body,
     font_size_px: f32 = 0,
     text_spacing_px: f32 = 0,
     pref_size: [2]Size = .{ .{}, .{} },
@@ -267,6 +279,11 @@ pub const Box = struct {
     border_color: Color = .transparent,
     treemap_sizes: []const u64 = &.{},
     treemap_names: []const []const u8 = &.{},
+    treemap_colors: []const Color = &.{},
+    treemap_children: []const treemap.Range = &.{},
+    treemap_child_sizes: []const u64 = &.{},
+    treemap_child_names: []const []const u8 = &.{},
+    treemap_highlight: ?u32 = null,
 
     rect: Rect = .{},
     clip_rect: Rect = .{},
@@ -399,6 +416,7 @@ const stack_declarations = .{
     .{ "padding_y_px", f32, @as(f32, 0) },
     .{ "child_gap_px", f32, @as(f32, 0) },
     .{ "text_align", Align, Align.start },
+    .{ "font_face", Face, Face.body },
     .{ "font_size_px", f32, @as(f32, 16) },
     .{ "text_spacing_px", f32, @as(f32, 0) },
     .{ "fixed_x", f32, @as(f32, 0) },
@@ -437,7 +455,12 @@ fn stacks_auto_pop(stacks: *Stacks) void {
     }
 }
 
-pub const MeasureText = *const fn (text: []const u8, font_size_px: f32, spacing_px: f32) [2]f32;
+pub const MeasureText = *const fn (
+    face: Face,
+    text: []const u8,
+    font_size_px: f32,
+    spacing_px: f32,
+) [2]f32;
 
 pub const Options = struct {
     box_count_max: u32,
@@ -543,8 +566,8 @@ pub fn end_build() void {
     const box_root = g.root.?;
     assert(g.stacks.parent.top() == box_root);
 
-    view_offsets_animate();
     layout(box_root, g.screen_size[0], g.screen_size[1]);
+    view_offsets_animate();
     box_table_prune();
     g.building = false;
 }
@@ -713,6 +736,7 @@ pub fn build_box_display(hash_string: []const u8, display: []const u8, flags_ext
     box_style_apply(box, flags_extra);
     if (box.flags.draw_text and box.display_string.len > 0) {
         box.text_size_px = g.measure_text(
+            box.font_face,
             box.display_string,
             box.font_size_px,
             box.text_spacing_px,
@@ -761,6 +785,7 @@ fn box_style_apply(box: *Box, flags_extra: BoxFlags) void {
     box.padding_px = .{ top(.padding_x_px), top(.padding_y_px) };
     box.child_gap_px = top(.child_gap_px);
     box.text_align = top(.text_align);
+    box.font_face = top(.font_face);
     box.font_size_px = top(.font_size_px);
     box.text_spacing_px = top(.text_spacing_px);
     box.fixed_position = .{ top(.fixed_x), top(.fixed_y) };
@@ -803,7 +828,8 @@ pub fn print(comptime format: []const u8, args: anytype) []const u8 {
 
 const testing = std.testing;
 
-fn test_measure_text(string: []const u8, font_size_px: f32, spacing_px: f32) [2]f32 {
+fn test_measure_text(face: Face, string: []const u8, font_size_px: f32, spacing_px: f32) [2]f32 {
+    _ = face;
     _ = spacing_px;
     const glyph_count: f32 = @floatFromInt(string.len);
     return .{ glyph_count * font_size_px / 2, font_size_px };
@@ -871,6 +897,15 @@ test "push_parent_box links children" {
     try testing.expectEqual(@as(u32, 2), parent.child_count);
     try testing.expect(parent.first.?.key == BoxKey.from_string(parent.key, "child1"));
     try testing.expect(parent.last.?.key == BoxKey.from_string(parent.key, "child2"));
+}
+
+test "lerp from transparent keeps the opaque color's hue" {
+    const hover: Color = .hex(0xf1f1f3);
+    const halfway = Color.lerp(.transparent, hover, 0.5);
+    try testing.expectEqual(hover.r, halfway.r);
+    try testing.expectEqual(hover.b, halfway.b);
+    try testing.expect(halfway.a == 128 or halfway.a == 127);
+    try testing.expect(Color.eql(Color.lerp(.transparent, .transparent, 0.3), .transparent));
 }
 
 test "parse_tag separators" {

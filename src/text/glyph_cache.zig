@@ -8,10 +8,13 @@ const upload_side_max_px = glyph_side_max_px + 2 * gutter_px;
 
 pub const GlyphKey = struct {
     glyph_id: u32,
-    pixel_size: u32,
+    pixel_size: u16,
+    face: u8,
 
     fn hash(key: GlyphKey) u64 {
-        return std.hash.int((@as(u64, key.glyph_id) << 32) | key.pixel_size);
+        const packed_key = (@as(u64, key.glyph_id) << 32) | (@as(u64, key.face) << 16) |
+            key.pixel_size;
+        return std.hash.int(packed_key);
     }
 };
 
