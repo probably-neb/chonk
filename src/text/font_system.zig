@@ -141,13 +141,17 @@ pub const FontSystem = struct {
         return .{ @max(pen_x, 0), @max(height, 0) };
     }
 
-    pub fn cap_height(font_system: *const FontSystem, face: Face, font_size_px: f32) f32 {
+    pub fn baseline_below_center(
+        font_system: *const FontSystem,
+        face: Face,
+        font_size_px: f32,
+    ) f32 {
         const pixel_size = pixel_size_from_float(font_size_px) orelse return 0;
         const cap_height_em = font_system.faces[@backingInt(face)].cap_height_em;
-        return cap_height_em * @as(f32, @floatFromInt(pixel_size));
+        return cap_height_em * @as(f32, @floatFromInt(pixel_size)) / 2;
     }
 
-    pub fn baseline_top(
+    pub fn line_top_for_baseline(
         font_system: *FontSystem,
         face: Face,
         font_size_px: f32,

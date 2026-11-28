@@ -118,14 +118,12 @@ fn text_draw(box: *const ui.Box) void {
     const x = x_start + free_x * box.text_align.factor();
     const center_y = @as(f32, @floatFromInt(box.rect.y)) +
         @as(f32, @floatFromInt(box.rect.h)) / 2;
-    const cap_height = if (box.text_cap_height_px > 0)
-        box.text_cap_height_px
-    else
-        text.font_system.cap_height(box.font_face, box.font_size_px);
-    const y = text.font_system.baseline_top(
+    const baseline_below_center = box.baseline_below_center_px orelse
+        text.font_system.baseline_below_center(box.font_face, box.font_size_px);
+    const y = text.font_system.line_top_for_baseline(
         box.font_face,
         box.font_size_px,
-        center_y + cap_height / 2,
+        center_y + baseline_below_center,
     );
     text.font_system.draw_text(
         box.font_face,

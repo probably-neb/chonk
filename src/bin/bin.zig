@@ -348,7 +348,8 @@ fn header_build(row: u32) void {
     ui.set_next(.child_gap_px, 4);
     _ = ui.push_parent_box("header", .{ .clip = true });
     defer ui.pop_parent();
-    ui.push(.text_cap_height_px, text.font_system.cap_height(.display, theme.font_wordmark_px));
+    const baseline = text.font_system.baseline_below_center(.display, theme.font_wordmark_px);
+    ui.push(.baseline_below_center_px, baseline);
 
     ui.set_next(.font_face, .display);
     ui.set_next(.font_size_px, theme.font_wordmark_px);
@@ -365,7 +366,7 @@ fn header_build(row: u32) void {
     ui.pop_parent();
     ui.spacer(.pixels(12, 1));
     status_build(row);
-    ui.pop(.text_cap_height_px);
+    ui.pop(.baseline_below_center_px);
 }
 
 fn back_button_build() bool {
@@ -419,12 +420,13 @@ fn status_build(row: u32) void {
     defer ui.pop_parent();
     if (scanning) {
         const pulse = (@sin(@as(f32, @floatCast(rl.getTime())) * 6) + 1) / 2;
-        const cap_drop = ui.top(.text_cap_height_px) -
-            text.font_system.cap_height(.body, theme.font_small_px);
+        const baseline_shared = ui.top(.baseline_below_center_px) orelse 0;
+        const baseline_own = text.font_system.baseline_below_center(.body, theme.font_small_px);
+        const dot_drop = baseline_shared - baseline_own;
         ui.set_next_size(.pixels(8, 1), .fraction(1, 1));
         ui.set_next(.child_align_y, .center);
         _ = ui.push_parent_box("dot", .{});
-        ui.spacer(.pixels(cap_drop, 1));
+        ui.spacer(.pixels(dot_drop * 2, 1));
         swatch_build(Color.lerp(theme.accent, theme.palette[1], pulse), 8);
         ui.pop_parent();
     }
