@@ -260,12 +260,9 @@ fn select_build() void {
     ui.set_next(.font_size_px, 96);
     ui.set_next(.fg_color, theme.accent);
     _ = ui.label("chonk");
-    ui.set_next(.font_size_px, 19);
-    ui.set_next(.fg_color, theme.muted);
-    _ = ui.label("what's eating your disk?");
     if (app.scan_error) |err| {
         ui.set_next(.fg_color, theme.danger);
-        _ = ui.label(ui.print("couldn't scan that: {t}", .{err}));
+        _ = ui.label(ui.print("scan failed: {t}", .{err}));
     }
     ui.spacer(.pixels(28, 1));
 
@@ -302,12 +299,7 @@ fn select_path_build(path: fs_index.TopLevelPath, path_index: u32) bool {
         _ = ui.label(path.device);
     }
     ui.pop_parent();
-
-    const signal = ui.box_signal(card);
-    ui.set_next(.font_face, .display);
-    ui.set_next(.fg_color, ui.Color.lerp(theme.muted, theme.accent, card.hot_t));
-    _ = ui.label("scan ›");
-    return signal.clicked();
+    return ui.box_signal(card).clicked();
 }
 
 fn swatch_build(color: Color, side_px: f32) void {
@@ -478,21 +470,11 @@ fn sidebar_build(row: u32, viewer_width: i32, hover_previous: ?u32) void {
     _ = ui.push_parent_box("sidebar", .{ .clip = true });
     defer ui.pop_parent();
 
-    ui.set_next_size(.fill, .fit);
-    ui.set_next_padding(4, 0);
-    ui.set_next(.child_gap_px, 2);
-    _ = ui.push_parent_box("summary", .{});
     ui.set_next(.font_face, .display);
     ui.set_next(.font_size_px, 34);
     ui.set_next(.fg_color, theme.foreground);
+    ui.set_next_padding(4, 0);
     _ = ui.label(size_text(app.entries_total_bytes));
-    ui.set_next(.font_size_px, theme.font_small_px);
-    ui.set_next(.fg_color, theme.muted);
-    const noun = if (app.entry_count == 1) "thing" else "things";
-    _ = ui.label(ui.print("{d} {s} in {s}", .{
-        app.entry_count, noun, app.index.row_name(row),
-    }));
-    ui.pop_parent();
     ui.spacer(.pixels(theme.gap_px, 1));
     list_build(row, hover_previous);
 }
@@ -509,7 +491,7 @@ fn list_build(row: u32, hover_previous: ?u32) void {
     if (app.listing.status == .open_failed or app.listing.status == .read_failed) {
         ui.set_next(.fg_color, theme.danger);
         ui.set_next_padding(4, 8);
-        _ = ui.label("some of this folder couldn't be read");
+        _ = ui.label("read failed");
     }
     const row_height: f32 = theme.row_height_px;
     const first_visible: u32 = @intFromFloat(@max(list.view_offset[1], 0) / row_height);
@@ -565,10 +547,6 @@ fn entry_row_build(entry: Entry, index: u32, linked: bool) ui.Signal {
     ui.set_next(.text_align, .end);
     ui.set_next_size(.pixels(70, 1), .text(1));
     _ = ui.label(size_text(entry.disk_usage_bytes));
-    ui.set_next(.fg_color, if (is_directory) theme.muted else Color.transparent);
-    ui.set_next(.font_face, .display);
-    ui.set_next_size(.pixels(8, 1), .text(1));
-    _ = ui.label("›");
     ui.pop_parent();
 
     ui.set_next_size(.fraction(1, 1), .pixels(3, 1));
@@ -631,11 +609,6 @@ fn tooltip_build(map: *ui.Box) void {
     ui.set_next(.fg_color, theme.foreground);
     const bytes = entry.disk_usage_bytes;
     _ = ui.label(ui.print("{s} · {s}", .{ size_text(bytes), share_text(bytes) }));
-    if (entry.kind == .directory) {
-        ui.set_next(.font_size_px, theme.font_small_px);
-        ui.set_next(.fg_color, theme.muted);
-        _ = ui.label("click to dive in");
-    }
 }
 
 fn entries_collect(row: u32) void {
