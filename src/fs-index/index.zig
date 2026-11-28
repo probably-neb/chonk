@@ -20,6 +20,9 @@
 //! one atomic increment and wait for it to be queued, so there are no task
 //! allocations, locks or descriptor leases. Each directory is opened with
 //! `openat2` from the root descriptor using a path rebuilt from parent links.
+//! Worker threads are spawned once at init. Between scans they sleep on a
+//! futex; during a scan an idle worker polls, since a queued row is usually
+//! microseconds away and a futex handoff per row would cost more than it saves.
 //!
 //! Aggregation: a row is complete once it and every child row are complete.
 //! `pending` counts the row itself while it enumerates, plus each incomplete
@@ -72,6 +75,12 @@ root_path_buffer: [path_bytes_max]u8,
 root_path_length: u32,
 worker_count: u32,
 workers: [worker_count_max]std.Thread,
+/// Incremented to start a scan, or to stop the workers once `stopping` is set.
+/// Workers sleep on it between scans.
+scan_generation: std.atomic.Value(u32),
+/// Workers still running the current scan. `scan_wait` sleeps on it.
+workers_busy: std.atomic.Value(u32),
+stopping: std.atomic.Value(bool),
 
 pub const Options = struct {
     row_count_max: u32,
@@ -121,6 +130,8 @@ comptime {
     assert(@sizeOf(Worker) < worker_stack_size / 2);
 }
 
+/// Allocates every buffer and spawns the worker threads. Workers keep a pointer
+/// to `index`, so it must not move until `deinit`.
 pub fn init(index: *Index, gpa: std.mem.Allocator, options: Options) !void {
     assert(options.row_count_max > 0);
     // Workers reserve before checking, so the row and name counters can pass
@@ -160,12 +171,26 @@ pub fn init(index: *Index, gpa: std.mem.Allocator, options: Options) !void {
         .root_path_length = 0,
         .worker_count = options.worker_count,
         .workers = undefined,
+        .scan_generation = .init(0),
+        .workers_busy = .init(0),
+        .stopping = .init(false),
     };
     @memset(index.state, @intFromEnum(State.free));
+
+    var spawned: u32 = 0;
+    errdefer index.workers_stop(spawned);
+    while (spawned < index.worker_count) : (spawned += 1) {
+        index.workers[spawned] = try std.Thread.spawn(
+            .{ .stack_size = worker_stack_size, .allocator = null },
+            worker_main,
+            .{index},
+        );
+    }
 }
 
 pub fn deinit(index: *Index, gpa: std.mem.Allocator) void {
     assert(index.root_fd == -1);
+    index.workers_stop(index.worker_count);
 
     gpa.free(index.parent);
     gpa.free(index.first_child);
@@ -204,7 +229,7 @@ pub fn scan_start(index: *Index, path: []const u8) !void {
         _ = linux.close(fd);
         return if (stat_failed) error.RootStatFailed else error.MountIdUnsupported;
     }
-    // From here the descriptor belongs to the index and `scan_join` closes it.
+    // From here the descriptor belongs to the index and `scan_wait` closes it.
     index.root_fd = fd;
     index.root_mount_id = statx_mount_id_get(&stat);
     index.row_write(0, .{
@@ -215,21 +240,23 @@ pub fn scan_start(index: *Index, path: []const u8) !void {
     });
     index.row_count.store(1, .release);
 
-    var spawned: u32 = 0;
-    errdefer index.scan_join(spawned);
-    while (spawned < index.worker_count) : (spawned += 1) {
-        index.workers[spawned] = try std.Thread.spawn(
-            .{ .stack_size = worker_stack_size, .allocator = null },
-            worker_main,
-            .{index},
-        );
-    }
+    assert(index.workers_busy.load(.acquire) == 0);
+    index.workers_busy.store(index.worker_count, .release);
+    // Release publishes the reset and the root row to every worker.
+    _ = index.scan_generation.fetchAdd(1, .release);
+    std.Thread.Futex.wake(&index.scan_generation, worker_count_max);
 }
 
 /// Waits for the scan to finish or for cancellation to take effect.
 pub fn scan_wait(index: *Index) void {
     assert(index.root_fd != -1);
-    index.scan_join(index.worker_count);
+    while (true) {
+        const busy = index.workers_busy.load(.acquire);
+        if (busy == 0) break;
+        std.Thread.Futex.wait(&index.workers_busy, busy);
+    }
+    _ = linux.close(index.root_fd);
+    index.root_fd = -1;
 }
 
 pub fn scan_cancel(index: *Index) void {
@@ -273,16 +300,14 @@ fn reset(index: *Index) void {
     index.hardlinks_overflowed.store(false, .release);
 }
 
-fn scan_join(index: *Index, spawned: u32) void {
-    assert(spawned <= index.worker_count);
-    // Workers exit once the root completes, so a partial spawn must cancel
-    // to release workers waiting on rows that will never be queued.
-    if (spawned < index.worker_count) index.scan_cancel();
-    for (index.workers[0..spawned]) |worker| worker.join();
-    if (index.root_fd != -1) {
-        _ = linux.close(index.root_fd);
-        index.root_fd = -1;
-    }
+/// Stops and joins the first `count` workers. Only called between scans.
+fn workers_stop(index: *Index, count: u32) void {
+    assert(count <= index.worker_count);
+    assert(index.workers_busy.load(.acquire) == 0);
+    index.stopping.store(true, .release);
+    _ = index.scan_generation.fetchAdd(1, .release);
+    std.Thread.Futex.wake(&index.scan_generation, worker_count_max);
+    for (index.workers[0..count]) |worker| worker.join();
 }
 
 /// A directory's own inode adds its allocated blocks to the totals, but not
@@ -321,12 +346,34 @@ const Worker = struct {
 
 fn worker_main(index: *Index) void {
     var worker: Worker = undefined;
+    var generation_seen: u32 = 0;
+    while (true) {
+        // Sleep until the next scan, or until told to stop.
+        while (true) {
+            const generation = index.scan_generation.load(.acquire);
+            if (generation != generation_seen) {
+                generation_seen = generation;
+                break;
+            }
+            std.Thread.Futex.wait(&index.scan_generation, generation);
+        }
+        if (index.stopping.load(.acquire)) return;
+
+        index.worker_scan(&worker);
+        // Release makes this worker's row writes visible to `scan_wait`.
+        if (index.workers_busy.fetchSub(1, .acq_rel) == 1) {
+            std.Thread.Futex.wake(&index.workers_busy, 1);
+        }
+    }
+}
+
+fn worker_scan(index: *Index, worker: *Worker) void {
     while (true) {
         if (index.cancelled.load(.acquire)) return;
         const row = index.row_cursor.fetchAdd(1, .monotonic);
         if (row >= index.state.len) return;
         if (!index.worker_wait_queued(row)) return;
-        index.worker_scan_directory(&worker, row);
+        index.worker_scan_directory(worker, row);
     }
 }
 
@@ -829,6 +876,12 @@ test "scan cancellation stops the workers" {
     index.scan_cancel();
     index.scan_wait();
     try testing.expect(index.root_fd == -1);
+
+    // The same workers then run a full scan with nothing left over.
+    try test_scan(&index, root);
+    const reference = try test_reference_totals(temp.dir);
+    try testing.expectEqual(reference.size_blocks, index.size_blocks[0]);
+    try testing.expectEqual(reference.entry_count, index.entry_count[0]);
 }
 
 fn test_row_find(index: *const Index, parent: u32, name: []const u8) ?u32 {
