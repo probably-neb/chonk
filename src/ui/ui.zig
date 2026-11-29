@@ -573,13 +573,9 @@ pub fn end_build() void {
     g.building = false;
 }
 
-pub fn layout_now(box: *Box, size_px: [2]f32) void {
+pub fn layout_now(box: *Box) void {
     assert(g.building);
-    @import("layout.zig").layout_now(box, size_px);
-}
-
-pub fn screen_size() [2]u16 {
-    return g.screen_size;
+    @import("layout.zig").layout_now(box);
 }
 
 pub fn root_box() ?*Box {

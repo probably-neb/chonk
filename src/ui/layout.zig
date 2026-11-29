@@ -23,12 +23,13 @@ pub fn layout(root: *Box, screen_width_px: u16, screen_height_px: u16) void {
     text_baselines(root);
 }
 
-pub fn layout_now(box: *Box, size_px: [2]f32) void {
+pub fn layout_now(box: *Box) void {
     assert(box.laid_out_origin == null);
-    box.pref_size = .{ .pixels(size_px[0], 1), .pixels(size_px[1], 1) };
-    box.rect.w = pixel_snap(size_px[0]);
-    box.rect.h = pixel_snap(size_px[1]);
     inline for (.{ Axis.x, Axis.y }) |axis| {
+        const axis_index = @backingInt(axis);
+        const size_px = size_resolved(box, axis);
+        box.pref_size[axis_index] = .pixels(size_px, 1);
+        if (axis == .x) box.rect.w = pixel_snap(size_px) else box.rect.h = pixel_snap(size_px);
         sizes_standalone(box, axis);
         sizes_upwards(box, axis);
         sizes_downwards(box, axis);
@@ -37,6 +38,52 @@ pub fn layout_now(box: *Box, size_px: [2]f32) void {
     }
     text_baselines(box);
     box.laid_out_origin = .{ box.rect.x, box.rect.y };
+}
+
+fn size_resolved(box: *Box, comptime axis: Axis) f32 {
+    const axis_index = @backingInt(axis);
+    if (box.laid_out_origin != null) return box.fixed_size[axis_index];
+    const size = box.pref_size[axis_index];
+    const parent = box.parent;
+    const along_parent = if (parent) |p|
+        p.child_layout_axis == axis and !is_floating(box, axis)
+    else
+        false;
+    assert(!along_parent or size.strictness == 1);
+    var resolved: f32 = switch (size.kind) {
+        .pixels => size.value,
+        .text => text: {
+            const box_insets = insets(box, axis);
+            break :text @ceil(box.text_size_px[axis_index]) + box_insets.before +
+                box_insets.after;
+        },
+        .children_sum => children: {
+            sizes_standalone(box, axis);
+            sizes_upwards(box, axis);
+            sizes_downwards(box, axis);
+            break :children box.fixed_size[axis_index];
+        },
+        .parent_fraction => fraction: {
+            assert(!along_parent);
+            break :fraction @round(size_inner_resolved(parent.?, axis) * size.value);
+        },
+        .none => unreachable,
+    };
+    if (parent) |p| {
+        const parent_fits_children = p.pref_size[axis_index].kind == .children_sum;
+        if (!along_parent and !allows_overflow(p, axis) and !parent_fits_children and
+            !is_floating(box, axis))
+        {
+            resolved = @min(resolved, size_inner_resolved(p, axis));
+        }
+    }
+    return @max(resolved, box.min_size[axis_index]);
+}
+
+fn size_inner_resolved(box: *Box, comptime axis: Axis) f32 {
+    if (box.pref_size[@backingInt(axis)].kind == .children_sum) return 0;
+    const box_insets = insets(box, axis);
+    return @max(size_resolved(box, axis) - box_insets.before - box_insets.after, 0);
 }
 
 fn is_laid_out(box: *const Box, root: *const Box) bool {
@@ -98,6 +145,10 @@ fn insets(box: *const Box, comptime axis: Axis) Insets {
 fn size_inner(box: *const Box, comptime axis: Axis) f32 {
     const box_insets = insets(box, axis);
     return @max(box.fixed_size[@backingInt(axis)] - box_insets.before - box_insets.after, 0);
+}
+
+fn allows_overflow(box: *const Box, comptime axis: Axis) bool {
+    return if (axis == .x) box.flags.allow_overflow_x else box.flags.allow_overflow_y;
 }
 
 fn is_floating(box: *const Box, comptime axis: Axis) bool {
@@ -175,11 +226,7 @@ fn sizes_constrain(root: *Box, comptime axis: Axis) void {
     var node: ?*Box = root;
     while (node) |box| : (node = next_pre_order(box, root)) {
         if (box.first == null or is_laid_out(box, root)) continue;
-        const allow_overflow = switch (axis) {
-            .x => box.flags.allow_overflow_x,
-            .y => box.flags.allow_overflow_y,
-        };
-        if (allow_overflow) {
+        if (allows_overflow(box, axis)) {
             children_fractions_resolve(box, axis);
         } else if (axis == box.child_layout_axis) {
             children_shrink(box, axis);
@@ -505,24 +552,26 @@ test "laid out subtree keeps its edits and moves with its box" {
     var boxes: [5]Box = @splat(.{});
     const root = test_tree(&boxes, &.{ null, 0, 0, 2, 2 });
     root.child_layout_axis = .y;
+    root.pref_size = .{ .pixels(30, 1), .pixels(30, 1) };
     boxes[1].pref_size = .{ .fraction(1, 1), .pixels(7, 1) };
     const row = &boxes[2];
+    row.pref_size = .{ Size.fill, .pixels(10, 1) };
     row.child_layout_axis = .x;
     row.child_align = .{ .start, .center };
     boxes[3].pref_size = .{ .pixels(4, 1), .pixels(2, 1) };
     boxes[4].pref_size = .{ Size.fill, Size.fill };
     boxes[4].text_cap_height_px = 6;
     row.rect = .{ .x = 2, .y = 40 };
-    layout_now(row, .{ 20, 10 });
+    layout_now(row);
     try testing.expectEqual(ui.Rect{ .x = 2, .y = 44, .w = 4, .h = 2 }, boxes[3].rect);
-    try testing.expectEqual(ui.Rect{ .x = 6, .y = 40, .w = 16, .h = 10 }, boxes[4].rect);
+    try testing.expectEqual(ui.Rect{ .x = 6, .y = 40, .w = 26, .h = 10 }, boxes[4].rect);
     try testing.expectEqual(@as(i32, 48), boxes[4].text_baseline_y);
     boxes[3].rect.y = 41;
     boxes[4].text_baseline_y = 49;
 
     layout(root, 30, 30);
-    try testing.expectEqual(ui.Rect{ .x = 0, .y = 7, .w = 20, .h = 10 }, row.rect);
+    try testing.expectEqual(ui.Rect{ .x = 0, .y = 7, .w = 30, .h = 10 }, row.rect);
     try testing.expectEqual(ui.Rect{ .x = 0, .y = 8, .w = 4, .h = 2 }, boxes[3].rect);
-    try testing.expectEqual(ui.Rect{ .x = 4, .y = 7, .w = 16, .h = 10 }, boxes[4].rect);
+    try testing.expectEqual(ui.Rect{ .x = 4, .y = 7, .w = 26, .h = 10 }, boxes[4].rect);
     try testing.expectEqual(@as(i32, 16), boxes[4].text_baseline_y);
 }

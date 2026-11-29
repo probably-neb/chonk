@@ -344,6 +344,7 @@ fn viewer_build() void {
 }
 
 fn header_build(row: u32) void {
+    ui.set_next_size(.fill, .pixels(theme.header_height_px, 1));
     ui.set_next(.child_layout_axis, .x);
     ui.set_next(.child_align_y, .center);
     ui.set_next_padding(theme.gap_px + 4, 0);
@@ -367,8 +368,7 @@ fn header_build(row: u32) void {
     ui.spacer(.pixels(12, 1));
     const status = status_build(row);
 
-    const width: f32 = @floatFromInt(ui.screen_size()[0]);
-    ui.layout_now(header_row, .{ width, theme.header_height_px });
+    ui.layout_now(header_row);
     const baseline = wordmark.text_baseline_y;
     var node: ?*ui.Box = header_row;
     while (node) |box| : (node = ui.tree_next_pre_order(box, header_row)) {
@@ -497,10 +497,10 @@ fn sidebar_build(row: u32, viewer_width: i32, hover_previous: ?u32) void {
     ui.set_next_padding(4, 0);
     _ = ui.label(size_text(app.entries_total_bytes));
     ui.spacer(.pixels(theme.gap_px, 1));
-    list_build(row, width, hover_previous);
+    list_build(row, hover_previous);
 }
 
-fn list_build(row: u32, width: f32, hover_previous: ?u32) void {
+fn list_build(row: u32, hover_previous: ?u32) void {
     ui.set_next_size(.fill, .fill);
     const list = ui.push_parent_box(ui.print("##list{d}", .{row}), .{
         .view_scroll = true,
@@ -526,7 +526,7 @@ fn list_build(row: u32, width: f32, hover_previous: ?u32) void {
     if (start > 0) ui.spacer(.pixels(@as(f32, @floatFromInt(start)) * row_height, 1));
     for (app.entries[start..end], start..) |entry, entry_index| {
         const index: u32 = @intCast(entry_index);
-        const signal = entry_row_build(entry, index, width, hover_previous == index);
+        const signal = entry_row_build(entry, index, hover_previous == index);
         if (signal.hovering()) app.hover_entry = index;
         if (signal.clicked()) app.request = .{ .enter = entry.row };
     }
@@ -535,7 +535,7 @@ fn list_build(row: u32, width: f32, hover_previous: ?u32) void {
     );
 }
 
-fn entry_row_build(entry: Entry, index: u32, width: f32, linked: bool) ui.Signal {
+fn entry_row_build(entry: Entry, index: u32, linked: bool) ui.Signal {
     const is_directory = entry.kind == .directory;
     const color = app.entry_colors[index];
     ui.set_next_size(.fraction(1, 1), .pixels(theme.row_height_px, 1));
@@ -579,7 +579,7 @@ fn entry_row_build(entry: Entry, index: u32, width: f32, linked: bool) ui.Signal
     _ = ui.build_box("", .{ .draw_background = true });
     ui.pop_parent();
 
-    ui.layout_now(row_box, .{ width, theme.row_height_px });
+    ui.layout_now(row_box);
     size.text_baseline_y = name.text_baseline_y;
     const name_cap_height: i32 = @intFromFloat(@round(name.text_cap_height_px));
     swatch.rect.y = name.text_baseline_y - @divFloor(name_cap_height, 2) -
