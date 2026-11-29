@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const rl = @import("raylib");
 const fs_index = @import("fs-index");
 const text = @import("text");
+const treemap = @import("treemap");
 const ui = @import("ui");
 const Index = fs_index.Index;
 const Color = ui.Color;
@@ -100,11 +101,12 @@ const App = struct {
     entry_sizes: [entry_count_max]u64,
     entry_names: [entry_count_max][]const u8,
     entry_colors: [entry_count_max]Color,
-    entry_children: [entry_count_max]ui.treemap.Range,
+    entry_children: [entry_count_max]treemap.Range,
     child_sizes: [nested_child_count_max]u64,
     child_names: [nested_child_count_max][]const u8,
     child_scratch: [nested_children_per_entry_max]Child,
     hover_entry: ?u32,
+    treemap: treemap.Treemap,
     entry_count: u32,
     entries_total_bytes: u64,
     entries_scanned_previous: u64,
@@ -129,6 +131,7 @@ pub fn main(init: std.process.Init) !void {
     app.nav_depth = 0;
     app.entry_count = 0;
     app.hover_entry = null;
+    app.treemap = .{};
     app.entries_row = Index.row_none;
     app.entries_final = false;
     app.entries_scanned_previous = 0;
@@ -184,7 +187,7 @@ fn frame() void {
 
     rl.beginDrawing();
     defer rl.endDrawing();
-    rl.clearBackground(ui.treemap.rl_color(theme.background));
+    rl.clearBackground(ui.rl_color(theme.background));
     ui.draw(ui.root_box().?);
 }
 
@@ -334,7 +337,7 @@ fn viewer_build() void {
     app.hover_entry = null;
     const map = treemap_build();
     sidebar_build(row, viewer.rect.w, hover_previous);
-    map.treemap_highlight = app.hover_entry;
+    app.treemap.highlight = app.hover_entry;
     ui.pop_parent();
     ui.spacer(.pixels(theme.gap_px, 1));
     tooltip_build(map);
@@ -460,16 +463,17 @@ fn status_text(row: u32, scanning: bool) []const u8 {
 
 fn treemap_build() *ui.Box {
     ui.set_next_size(.fill, .fill);
-    const map = ui.build_box("treemap", .{ .draw_treemap = true, .clickable = true });
-    map.treemap_sizes = app.entry_sizes[0..app.entry_count];
-    map.treemap_names = app.entry_names[0..app.entry_count];
-    map.treemap_colors = app.entry_colors[0..app.entry_count];
-    map.treemap_children = app.entry_children[0..app.entry_count];
-    map.treemap_child_sizes = &app.child_sizes;
-    map.treemap_child_names = &app.child_names;
+    const map = ui.build_box("treemap", .{ .clickable = true });
+    app.treemap.sizes = app.entry_sizes[0..app.entry_count];
+    app.treemap.names = app.entry_names[0..app.entry_count];
+    app.treemap.colors = app.entry_colors[0..app.entry_count];
+    app.treemap.children = app.entry_children[0..app.entry_count];
+    app.treemap.child_sizes = &app.child_sizes;
+    app.treemap.child_names = &app.child_names;
+    map.custom_draw = app.treemap.custom_draw();
     const signal = ui.box_signal(map);
     if (!signal.hovering()) return map;
-    const item = ui.treemap.item_at(signal.mouse_position) orelse return map;
+    const item = app.treemap.item_at(signal.mouse_position) orelse return map;
     if (item >= app.entry_count) return map;
     app.hover_entry = item;
     const entry = app.entries[item];

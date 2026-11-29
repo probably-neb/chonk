@@ -4,9 +4,14 @@ const assert = std.debug.assert;
 pub const layout = @import("layout.zig").layout;
 pub const interaction = @import("interaction.zig");
 pub const draw = @import("draw.zig").draw;
-pub const treemap = @import("treemap.zig");
+pub const rl_color = @import("draw.zig").rl_color;
 pub const input = @import("input.zig");
 pub const Face = @import("text").Face;
+
+pub const CustomDraw = struct {
+    function: *const fn (box: *const Box, data: *anyopaque) void,
+    data: *anyopaque,
+};
 
 pub const BoxKey = enum(u64) {
     none = 0,
@@ -133,7 +138,6 @@ pub const BoxFlags = packed struct(u32) {
     draw_border: bool = false,
     draw_text: bool = false,
     draw_hot_effects: bool = false,
-    draw_treemap: bool = false,
     draw_side_top: bool = false,
     draw_side_bottom: bool = false,
     draw_side_left: bool = false,
@@ -145,7 +149,7 @@ pub const BoxFlags = packed struct(u32) {
     allow_overflow_x: bool = false,
     allow_overflow_y: bool = false,
 
-    _padding: u11 = 0,
+    _padding: u12 = 0,
 
     pub const border_all: BoxFlags = .{
         .draw_border = true,
@@ -280,13 +284,7 @@ pub const Box = struct {
     hot_bg_color: Color = .transparent,
     fg_color: Color = .black,
     border_color: Color = .transparent,
-    treemap_sizes: []const u64 = &.{},
-    treemap_names: []const []const u8 = &.{},
-    treemap_colors: []const Color = &.{},
-    treemap_children: []const treemap.Range = &.{},
-    treemap_child_sizes: []const u64 = &.{},
-    treemap_child_names: []const []const u8 = &.{},
-    treemap_highlight: ?u32 = null,
+    custom_draw: ?CustomDraw = null,
 
     rect: Rect = .{},
     clip_rect: Rect = .{},

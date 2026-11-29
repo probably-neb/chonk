@@ -17,7 +17,12 @@ const modules = [_]Module{
         "Fredoka-SemiBold.ttf",
     } },
     .{ .name = "ui", .imports = &.{ "raylib", "text" } },
-    .{ .name = "bin", .exe = "chonk", .imports = &.{ "fs-index", "raylib", "text", "ui" } },
+    .{ .name = "treemap", .imports = &.{ "raylib", "text", "ui" } },
+    .{
+        .name = "bin",
+        .exe = "chonk",
+        .imports = &.{ "fs-index", "raylib", "text", "treemap", "ui" },
+    },
     .{
         .name = "bench-fs-index",
         .root = "bench/fs_index.zig",

@@ -1,7 +1,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const rl = @import("raylib");
-const ui = @import("ui.zig");
+const ui = @import("ui");
+const rl_color = ui.rl_color;
 const text = @import("text");
 
 pub const item_area_min_px2: f32 = 36;
@@ -31,31 +32,41 @@ pub const Range = struct { start: u32, count: u32 };
 
 const Region = struct { x: f32, y: f32, w: f32, h: f32 };
 
-const Tiles = struct {
-    rects: [tile_count_max]Region,
-    count: u32,
+pub const Treemap = struct {
+    sizes: []const u64 = &.{},
+    names: []const []const u8 = &.{},
+    colors: []const ui.Color = &.{},
+    children: []const Range = &.{},
+    child_sizes: []const u64 = &.{},
+    child_names: []const []const u8 = &.{},
+    highlight: ?u32 = null,
+    tiles: [tile_count_max]Region = undefined,
+    tile_count: u32 = 0,
+    nested_rects: [nested_count_max]Region = undefined,
+
+    pub fn item_at(map: *const Treemap, position: [2]i32) ?u32 {
+        const x: f32 = @floatFromInt(position[0]);
+        const y: f32 = @floatFromInt(position[1]);
+        for (map.tiles[0..map.tile_count], 0..) |tile, index| {
+            if (x >= tile.x and x < tile.x + tile.w and y >= tile.y and y < tile.y + tile.h) {
+                return @intCast(index);
+            }
+        }
+        return null;
+    }
+
+    pub fn custom_draw(map: *Treemap) ui.CustomDraw {
+        return .{ .function = draw, .data = map };
+    }
 };
 
-var tiles: Tiles = .{ .rects = undefined, .count = 0 };
-var nested_rects: [nested_count_max]Region = undefined;
-
-pub fn item_at(position: [2]i32) ?u32 {
-    const x: f32 = @floatFromInt(position[0]);
-    const y: f32 = @floatFromInt(position[1]);
-    for (tiles.rects[0..tiles.count], 0..) |tile, index| {
-        if (x >= tile.x and x < tile.x + tile.w and y >= tile.y and y < tile.y + tile.h) {
-            return @intCast(index);
-        }
-    }
-    return null;
-}
-
-pub fn draw(box: *const ui.Box) void {
-    const sizes = box.treemap_sizes;
-    assert(box.treemap_names.len == sizes.len);
-    assert(box.treemap_colors.len == sizes.len);
-    assert(box.treemap_children.len == 0 or box.treemap_children.len == sizes.len);
-    tiles.count = 0;
+fn draw(box: *const ui.Box, data: *anyopaque) void {
+    const map: *Treemap = @ptrCast(@alignCast(data));
+    const sizes = map.sizes;
+    assert(map.names.len == sizes.len);
+    assert(map.colors.len == sizes.len);
+    assert(map.children.len == 0 or map.children.len == sizes.len);
+    map.tile_count = 0;
     if (sizes.len == 0 or box.rect.is_empty()) return;
     var region: Region = .{
         .x = @floatFromInt(box.rect.x),
@@ -63,25 +74,25 @@ pub fn draw(box: *const ui.Box) void {
         .w = @floatFromInt(box.rect.w),
         .h = @floatFromInt(box.rect.h),
     };
-    tiles.count = @intCast(squarify(&region, sizes, &tiles.rects));
-    for (tiles.rects[0..tiles.count], 0..) |item, index| {
-        const highlighted = box.treemap_highlight == @as(u32, @intCast(index));
-        const base = box.treemap_colors[index];
+    map.tile_count = @intCast(squarify(&region, sizes, &map.tiles));
+    for (map.tiles[0..map.tile_count], 0..) |item, index| {
+        const highlighted = map.highlight == @as(u32, @intCast(index));
+        const base = map.colors[index];
         const color = if (highlighted) ui.Color.lerp(base, white, 0.25) else base;
-        const children: Range = if (box.treemap_children.len > 0)
-            box.treemap_children[index]
+        const children: Range = if (map.children.len > 0)
+            map.children[index]
         else
             .{ .start = 0, .count = 0 };
         const nested = children.count > 0 and @min(item.w, item.h) >= nested_side_min_px;
         if (nested) {
-            nested_tile_draw(box, item, color, index, children);
+            nested_tile_draw(map, item, color, index, children);
         } else {
-            tile_draw(item, color, box.treemap_names[index], sizes[index]);
+            tile_draw(item, color, map.names[index], sizes[index]);
         }
     }
-    if (tiles.count < sizes.len) remainder_draw(region, sizes.len - tiles.count);
-    if (box.treemap_highlight) |highlight| {
-        if (highlight < tiles.count) outline_draw(tiles.rects[highlight]);
+    if (map.tile_count < sizes.len) remainder_draw(region, sizes.len - map.tile_count);
+    if (map.highlight) |highlight| {
+        if (highlight < map.tile_count) outline_draw(map.tiles[highlight]);
     }
 }
 
@@ -209,7 +220,7 @@ fn tile_draw(item: Region, color: ui.Color, name: []const u8, size: u64) void {
 }
 
 fn nested_tile_draw(
-    box: *const ui.Box,
+    map: *Treemap,
     item: Region,
     color: ui.Color,
     index: usize,
@@ -218,7 +229,7 @@ fn nested_tile_draw(
     const tile = inset(item, gap_px);
     const frame = ui.Color.lerp(color, ink_dark, 0.62);
     rounded_fill(tile, frame);
-    label_draw(tile, box.treemap_names[index], box.treemap_sizes[index], frame);
+    label_draw(tile, map.names[index], map.sizes[index], frame);
     var region: Region = .{
         .x = tile.x + nested_inset_px,
         .y = tile.y + nested_header_px,
@@ -226,10 +237,10 @@ fn nested_tile_draw(
         .h = tile.h - nested_header_px - nested_inset_px,
     };
     const end = children.start + children.count;
-    const sizes = box.treemap_child_sizes[children.start..end];
-    const names = box.treemap_child_names[children.start..end];
-    const count = squarify(&region, sizes, &nested_rects);
-    for (nested_rects[0..count], names[0..count], 0..) |child, name, child_index| {
+    const sizes = map.child_sizes[children.start..end];
+    const names = map.child_names[children.start..end];
+    const count = squarify(&region, sizes, &map.nested_rects);
+    for (map.nested_rects[0..count], names[0..count], 0..) |child, name, child_index| {
         const block = inset(child, nested_gap_px);
         if (block.w <= 0 or block.h <= 0) continue;
         if (name.len == 0) {
@@ -347,8 +358,4 @@ fn outline_draw(item: Region) void {
     const radius = @min(corner_radius_max_px, side / 4);
     const roundness = if (side > 0) @min(1, radius * 2 / side) else 0;
     rl.drawRectangleRoundedLinesEx(rectangle(tile), roundness, 6, 2.5, rl_color(outline_color));
-}
-
-pub fn rl_color(color: ui.Color) rl.Color {
-    return .{ .r = color.r, .g = color.g, .b = color.b, .a = color.a };
 }

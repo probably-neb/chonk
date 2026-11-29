@@ -3,8 +3,6 @@ const assert = std.debug.assert;
 const rl = @import("raylib");
 const text = @import("text");
 const ui = @import("ui.zig");
-const treemap = @import("treemap.zig");
-const rl_color = treemap.rl_color;
 
 const Scissor = struct {
     screen: ui.Rect,
@@ -33,7 +31,7 @@ pub fn draw(root: *ui.Box) void {
         if (box.rect.intersect(box.clip_rect).is_empty()) continue;
         scissor.set(box.clip_rect);
         if (box.flags.draw_background) background_draw(box);
-        if (box.flags.draw_treemap) treemap.draw(box);
+        if (box.custom_draw) |custom| custom.function(box, custom.data);
         if (box.flags.draw_border) border_draw(box);
         if (box.flags.draw_text and box.display_string.len > 0) {
             const columns: ui.Rect = .{
@@ -46,6 +44,10 @@ pub fn draw(root: *ui.Box) void {
             text_draw(box);
         }
     }
+}
+
+pub fn rl_color(color: ui.Color) rl.Color {
+    return .{ .r = color.r, .g = color.g, .b = color.b, .a = color.a };
 }
 
 fn rectangle(rect: ui.Rect) rl.Rectangle {
