@@ -20,6 +20,65 @@ pub fn layout(root: *Box, screen_width_px: u16, screen_height_px: u16) void {
         positions(root, axis);
     }
     clip_rects(root);
+    text_baselines(root);
+}
+
+pub fn layout_now(box: *Box, size_px: [2]f32) void {
+    assert(!box.laid_out);
+    box.pref_size = .{ .pixels(size_px[0], 1), .pixels(size_px[1], 1) };
+    box.rect = .{ .w = pixel_snap(size_px[0]), .h = pixel_snap(size_px[1]) };
+    inline for (.{ Axis.x, Axis.y }) |axis| {
+        sizes_standalone(box, axis);
+        sizes_upwards(box, axis);
+        sizes_downwards(box, axis);
+        sizes_constrain(box, axis);
+        positions(box, axis);
+    }
+    text_baselines(box);
+    box.laid_out = true;
+}
+
+fn is_laid_out(box: *const Box, root: *const Box) bool {
+    return box != root and box.laid_out;
+}
+
+fn next_pre_order(current: *Box, root: *const Box) ?*Box {
+    if (!is_laid_out(current, root)) return ui.tree_next_pre_order(current, root);
+    var node = current;
+    while (node != root) {
+        if (node.next) |sibling| return sibling;
+        node = node.parent orelse return null;
+    }
+    return null;
+}
+
+fn first_post_order(root: *Box, subtree: *Box) *Box {
+    var node = subtree;
+    while (node.first) |first| {
+        if (is_laid_out(node, root)) break;
+        node = first;
+    }
+    return node;
+}
+
+fn next_post_order(current: *Box, root: *Box) ?*Box {
+    if (current == root) return null;
+    if (current.next) |sibling| return first_post_order(root, sibling);
+    return current.parent;
+}
+
+fn contents_shift(box: *Box, comptime axis: Axis) void {
+    const offset = rect_position(box, axis);
+    if (axis == .y) box.text_baseline_y += offset;
+    var node: ?*Box = box.first orelse return;
+    while (node) |descendant| : (node = ui.tree_next_pre_order(descendant, box)) {
+        if (axis == .x) {
+            descendant.rect.x += offset;
+        } else {
+            descendant.rect.y += offset;
+            descendant.text_baseline_y += offset;
+        }
+    }
 }
 
 const Insets = struct { before: f32, after: f32 };
@@ -62,7 +121,7 @@ fn size_available(box: *const Box, comptime axis: Axis) f32 {
 fn sizes_standalone(root: *Box, comptime axis: Axis) void {
     const axis_index = @backingInt(axis);
     var node: ?*Box = root;
-    while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
+    while (node) |box| : (node = next_pre_order(box, root)) {
         const size = box.pref_size[axis_index];
         switch (size.kind) {
             .pixels => box.fixed_size[axis_index] = size.value,
@@ -79,7 +138,7 @@ fn sizes_standalone(root: *Box, comptime axis: Axis) void {
 fn sizes_upwards(root: *Box, comptime axis: Axis) void {
     const axis_index = @backingInt(axis);
     var node: ?*Box = root.first;
-    while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
+    while (node) |box| : (node = next_pre_order(box, root)) {
         const size = box.pref_size[axis_index];
         if (size.kind != .parent_fraction) continue;
         const parent = box.parent.?;
@@ -93,8 +152,8 @@ fn sizes_upwards(root: *Box, comptime axis: Axis) void {
 
 fn sizes_downwards(root: *Box, comptime axis: Axis) void {
     const axis_index = @backingInt(axis);
-    var node: ?*Box = ui.tree_first_post_order(root);
-    while (node) |box| : (node = ui.tree_next_post_order(box, root)) {
+    var node: ?*Box = first_post_order(root, root);
+    while (node) |box| : (node = next_post_order(box, root)) {
         if (box.pref_size[axis_index].kind != .children_sum) continue;
         var main_sum: f32 = 0;
         var cross_max: f32 = 0;
@@ -113,8 +172,8 @@ fn sizes_downwards(root: *Box, comptime axis: Axis) void {
 
 fn sizes_constrain(root: *Box, comptime axis: Axis) void {
     var node: ?*Box = root;
-    while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
-        if (box.first == null) continue;
+    while (node) |box| : (node = next_pre_order(box, root)) {
+        if (box.first == null or is_laid_out(box, root)) continue;
         const allow_overflow = switch (axis) {
             .x => box.flags.allow_overflow_x,
             .y => box.flags.allow_overflow_y,
@@ -183,7 +242,11 @@ fn children_min_sizes_apply(parent: *Box, comptime axis: Axis) void {
 
 fn positions(root: *Box, comptime axis: Axis) void {
     var node: ?*Box = root;
-    while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
+    while (node) |box| : (node = next_pre_order(box, root)) {
+        if (is_laid_out(box, root)) {
+            contents_shift(box, axis);
+            continue;
+        }
         if (box.first == null) continue;
         if (axis == box.child_layout_axis) {
             children_position_main(box, axis);
@@ -270,12 +333,24 @@ fn pixel_snap(value: f32) i32 {
 }
 
 fn clip_rects(root: *Box) void {
-    root.clip_rect = root.rect;
-    var node: ?*Box = root.first;
+    var node: ?*Box = root;
     while (node) |box| : (node = ui.tree_next_pre_order(box, root)) {
-        const parent = box.parent.?;
+        const parent = box.parent orelse {
+            box.clip_rect = box.rect;
+            continue;
+        };
         const inherited = parent.clip_rect;
         box.clip_rect = if (parent.flags.clip) inherited.intersect(parent.rect) else inherited;
+    }
+}
+
+fn text_baselines(root: *Box) void {
+    var node: ?*Box = root;
+    while (node) |box| : (node = next_pre_order(box, root)) {
+        if (is_laid_out(box, root)) continue;
+        const center_y = @as(f32, @floatFromInt(box.rect.y)) +
+            @as(f32, @floatFromInt(box.rect.h)) / 2;
+        box.text_baseline_y = pixel_snap(center_y + box.text_cap_height_px / 2);
     }
 }
 
@@ -423,4 +498,29 @@ test "scrolled children move up and are clipped by their parent" {
     try testing.expectEqual(@as(f32, 20), boxes[1].view_bounds[1]);
     try testing.expect(!boxes[2].hit(5, 0));
     try testing.expect(boxes[3].hit(5, 4));
+}
+
+test "laid out subtree keeps its edits and moves with its box" {
+    var boxes: [5]Box = @splat(.{});
+    const root = test_tree(&boxes, &.{ null, 0, 0, 2, 2 });
+    root.child_layout_axis = .y;
+    boxes[1].pref_size = .{ .fraction(1, 1), .pixels(7, 1) };
+    const row = &boxes[2];
+    row.child_layout_axis = .x;
+    row.child_align = .{ .start, .center };
+    boxes[3].pref_size = .{ .pixels(4, 1), .pixels(2, 1) };
+    boxes[4].pref_size = .{ Size.fill, Size.fill };
+    boxes[4].text_cap_height_px = 6;
+    layout_now(row, .{ 20, 10 });
+    try testing.expectEqual(ui.Rect{ .x = 0, .y = 4, .w = 4, .h = 2 }, boxes[3].rect);
+    try testing.expectEqual(ui.Rect{ .x = 4, .y = 0, .w = 16, .h = 10 }, boxes[4].rect);
+    try testing.expectEqual(@as(i32, 8), boxes[4].text_baseline_y);
+    boxes[3].rect.y = 1;
+    boxes[4].text_baseline_y = 9;
+
+    layout(root, 30, 30);
+    try testing.expectEqual(ui.Rect{ .x = 0, .y = 7, .w = 20, .h = 10 }, row.rect);
+    try testing.expectEqual(ui.Rect{ .x = 0, .y = 8, .w = 4, .h = 2 }, boxes[3].rect);
+    try testing.expectEqual(ui.Rect{ .x = 4, .y = 7, .w = 16, .h = 10 }, boxes[4].rect);
+    try testing.expectEqual(@as(i32, 16), boxes[4].text_baseline_y);
 }

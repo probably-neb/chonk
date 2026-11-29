@@ -36,7 +36,13 @@ pub fn draw(root: *ui.Box) void {
         if (box.flags.draw_treemap) treemap.draw(box);
         if (box.flags.draw_border) border_draw(box);
         if (box.flags.draw_text and box.display_string.len > 0) {
-            scissor.set(box.rect.intersect(box.clip_rect));
+            const columns: ui.Rect = .{
+                .x = box.rect.x,
+                .y = box.clip_rect.y,
+                .w = box.rect.w,
+                .h = box.clip_rect.h,
+            };
+            scissor.set(columns.intersect(box.clip_rect));
             text_draw(box);
         }
     }
@@ -116,14 +122,10 @@ fn text_draw(box: *const ui.Box) void {
     const width_available = @as(f32, @floatFromInt(box.rect.w)) - padding_x * 2;
     const free_x = @max(width_available - box.text_size_px[0], 0);
     const x = x_start + free_x * box.text_align.factor();
-    const center_y = @as(f32, @floatFromInt(box.rect.y)) +
-        @as(f32, @floatFromInt(box.rect.h)) / 2;
-    const baseline_below_center = box.baseline_below_center_px orelse
-        text.font_system.baseline_below_center(box.font_face, box.font_size_px);
     const y = text.font_system.line_top_for_baseline(
         box.font_face,
         box.font_size_px,
-        center_y + baseline_below_center,
+        @floatFromInt(box.text_baseline_y),
     );
     text.font_system.draw_text(
         box.font_face,

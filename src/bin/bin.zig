@@ -285,7 +285,7 @@ fn select_path_build(path: fs_index.TopLevelPath, path_index: u32) bool {
     const card = ui.push_parent_box(ui.print("##path{d}", .{path_index}), .{ .clickable = true });
     defer ui.pop_parent();
     const color = theme.color_for(path_index, .directory);
-    swatch_build(color, 18);
+    _ = swatch_build(color, 18);
 
     ui.set_next_size(.fill, .fit);
     ui.set_next(.child_gap_px, 2);
@@ -303,11 +303,11 @@ fn select_path_build(path: fs_index.TopLevelPath, path_index: u32) bool {
     return ui.box_signal(card).clicked();
 }
 
-fn swatch_build(color: Color, side_px: f32) void {
+fn swatch_build(color: Color, side_px: f32) *ui.Box {
     ui.set_next_size(.pixels(side_px, 1), .pixels(side_px, 1));
     ui.set_next(.bg_color, color);
     ui.set_next(.corner_radius_px, side_px / 2);
-    _ = ui.build_box("", .{ .draw_background = true });
+    return ui.build_box("", .{ .draw_background = true });
 }
 
 fn viewer_build() void {
@@ -341,20 +341,17 @@ fn viewer_build() void {
 }
 
 fn header_build(row: u32) void {
-    ui.set_next_size(.fill, .pixels(theme.header_height_px, 1));
     ui.set_next(.child_layout_axis, .x);
     ui.set_next(.child_align_y, .center);
     ui.set_next_padding(theme.gap_px + 4, 0);
     ui.set_next(.child_gap_px, 4);
-    _ = ui.push_parent_box("header", .{ .clip = true });
+    const header_row = ui.push_parent_box("header", .{ .clip = true });
     defer ui.pop_parent();
-    const baseline = text.font_system.baseline_below_center(.display, theme.font_wordmark_px);
-    ui.push(.baseline_below_center_px, baseline);
 
     ui.set_next(.font_face, .display);
     ui.set_next(.font_size_px, theme.font_wordmark_px);
     ui.set_next(.fg_color, theme.accent);
-    _ = ui.label("chonk");
+    const wordmark = ui.label("chonk");
     ui.spacer(.pixels(14, 1));
     if (back_button_build()) app.request = .up;
     ui.set_next_size(.fill, .fraction(1, 1));
@@ -365,8 +362,18 @@ fn header_build(row: u32) void {
     breadcrumbs_build();
     ui.pop_parent();
     ui.spacer(.pixels(12, 1));
-    status_build(row);
-    ui.pop(.baseline_below_center_px);
+    const status = status_build(row);
+
+    const width: f32 = @floatFromInt(ui.screen_size()[0]);
+    ui.layout_now(header_row, .{ width, theme.header_height_px });
+    const baseline = wordmark.text_baseline_y;
+    var node: ?*ui.Box = header_row;
+    while (node) |box| : (node = ui.tree_next_pre_order(box, header_row)) {
+        if (box.flags.draw_text) box.text_baseline_y = baseline;
+    }
+    const dot = status.dot orelse return;
+    const status_cap_height: i32 = @intFromFloat(@round(status.label.text_cap_height_px));
+    dot.rect.y = baseline - @divFloor(status_cap_height, 2) - @divFloor(dot.rect.h, 2);
 }
 
 fn back_button_build() bool {
@@ -410,7 +417,12 @@ fn breadcrumbs_build() void {
     }
 }
 
-fn status_build(row: u32) void {
+const Status = struct {
+    label: *ui.Box,
+    dot: ?*ui.Box,
+};
+
+fn status_build(row: u32) Status {
     const scanning = app.index.row_state(0) != .complete;
     ui.set_next_size(.fit, .fraction(1, 1));
     ui.set_next(.child_layout_axis, .x);
@@ -418,22 +430,14 @@ fn status_build(row: u32) void {
     ui.set_next(.child_gap_px, 8);
     _ = ui.push_parent_box("status", .{});
     defer ui.pop_parent();
+    var dot: ?*ui.Box = null;
     if (scanning) {
         const pulse = (@sin(@as(f32, @floatCast(rl.getTime())) * 6) + 1) / 2;
-        const baseline_shared = ui.top(.baseline_below_center_px) orelse 0;
-        const baseline_own = text.font_system.baseline_below_center(.body, theme.font_small_px);
-        const dot_drop = baseline_shared - baseline_own;
-        ui.set_next_size(.pixels(8, 1), .fraction(1, 1));
-        ui.set_next(.child_align_y, .center);
-        _ = ui.push_parent_box("dot", .{});
-        ui.spacer(.pixels(dot_drop * 2, 1));
-        swatch_build(Color.lerp(theme.accent, theme.palette[1], pulse), 8);
-        ui.pop_parent();
+        dot = swatch_build(Color.lerp(theme.accent, theme.palette[1], pulse), 8);
     }
     ui.set_next(.fg_color, theme.muted);
     ui.set_next(.font_size_px, theme.font_small_px);
-    ui.set_next_size(.text(1), .fraction(1, 1));
-    _ = ui.label(status_text(row, scanning));
+    return .{ .label = ui.label(status_text(row, scanning)), .dot = dot };
 }
 
 fn status_text(row: u32, scanning: bool) []const u8 {
@@ -549,7 +553,7 @@ fn entry_row_build(entry: Entry, index: u32, linked: bool) ui.Signal {
     ui.set_next(.child_align_x, .center);
     ui.set_next(.child_align_y, .center);
     _ = ui.push_parent_box("", .{});
-    swatch_build(color, 9 + 5 * hot);
+    _ = swatch_build(color, 9 + 5 * hot);
     ui.pop_parent();
     ui.set_next(.fg_color, Color.lerp(ink, color, hot));
     ui.set_next(.font_size_px, theme.font_body_px);

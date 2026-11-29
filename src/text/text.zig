@@ -13,8 +13,16 @@ pub fn deinit(gpa: std.mem.Allocator) void {
     font_system.deinit(gpa);
 }
 
-pub fn measure(face: Face, text: []const u8, font_size_px: f32, spacing_px: f32) [2]f32 {
-    return font_system.measure_text(face, text, font_size_px, spacing_px);
+pub const Metrics = struct {
+    size_px: [2]f32,
+    cap_height_px: f32,
+};
+
+pub fn measure(face: Face, text: []const u8, font_size_px: f32, spacing_px: f32) Metrics {
+    return .{
+        .size_px = font_system.measure_text(face, text, font_size_px, spacing_px),
+        .cap_height_px = font_system.cap_height(face, font_size_px),
+    };
 }
 
 test {

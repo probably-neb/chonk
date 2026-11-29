@@ -259,8 +259,10 @@ pub const Box = struct {
     display_string: []const u8 = "",
     text_align: Align = .start,
     text_size_px: [2]f32 = .{ 0, 0 },
+    text_cap_height_px: f32 = 0,
+    text_baseline_y: i32 = 0,
+    laid_out: bool = false,
     font_face: Face = .body,
-    baseline_below_center_px: ?f32 = null,
     font_size_px: f32 = 0,
     text_spacing_px: f32 = 0,
     pref_size: [2]Size = .{ .{}, .{} },
@@ -418,7 +420,6 @@ const stack_declarations = .{
     .{ "child_gap_px", f32, @as(f32, 0) },
     .{ "text_align", Align, Align.start },
     .{ "font_face", Face, Face.body },
-    .{ "baseline_below_center_px", ?f32, null },
     .{ "font_size_px", f32, @as(f32, 16) },
     .{ "text_spacing_px", f32, @as(f32, 0) },
     .{ "fixed_x", f32, @as(f32, 0) },
@@ -462,7 +463,7 @@ pub const MeasureText = *const fn (
     text: []const u8,
     font_size_px: f32,
     spacing_px: f32,
-) [2]f32;
+) @import("text").Metrics;
 
 pub const Options = struct {
     box_count_max: u32,
@@ -572,6 +573,15 @@ pub fn end_build() void {
     view_offsets_animate();
     box_table_prune();
     g.building = false;
+}
+
+pub fn layout_now(box: *Box, size_px: [2]f32) void {
+    assert(g.building);
+    @import("layout.zig").layout_now(box, size_px);
+}
+
+pub fn screen_size() [2]u16 {
+    return g.screen_size;
 }
 
 pub fn root_box() ?*Box {
@@ -737,12 +747,14 @@ pub fn build_box_display(hash_string: []const u8, display: []const u8, flags_ext
     box_persistent_restore(box);
     box_style_apply(box, flags_extra);
     if (box.flags.draw_text and box.display_string.len > 0) {
-        box.text_size_px = g.measure_text(
+        const metrics = g.measure_text(
             box.font_face,
             box.display_string,
             box.font_size_px,
             box.text_spacing_px,
         );
+        box.text_size_px = metrics.size_px;
+        box.text_cap_height_px = metrics.cap_height_px;
     }
     if (box.key != .none) box_table_insert(box);
     if (parent) |p| push_child(p, box);
@@ -788,7 +800,6 @@ fn box_style_apply(box: *Box, flags_extra: BoxFlags) void {
     box.child_gap_px = top(.child_gap_px);
     box.text_align = top(.text_align);
     box.font_face = top(.font_face);
-    box.baseline_below_center_px = top(.baseline_below_center_px);
     box.font_size_px = top(.font_size_px);
     box.text_spacing_px = top(.text_spacing_px);
     box.fixed_position = .{ top(.fixed_x), top(.fixed_y) };
@@ -831,11 +842,19 @@ pub fn print(comptime format: []const u8, args: anytype) []const u8 {
 
 const testing = std.testing;
 
-fn test_measure_text(face: Face, string: []const u8, font_size_px: f32, spacing_px: f32) [2]f32 {
+fn test_measure_text(
+    face: Face,
+    string: []const u8,
+    font_size_px: f32,
+    spacing_px: f32,
+) @import("text").Metrics {
     _ = face;
     _ = spacing_px;
     const glyph_count: f32 = @floatFromInt(string.len);
-    return .{ glyph_count * font_size_px / 2, font_size_px };
+    return .{
+        .size_px = .{ glyph_count * font_size_px / 2, font_size_px },
+        .cap_height_px = font_size_px * 0.7,
+    };
 }
 
 pub fn test_init() !void {
