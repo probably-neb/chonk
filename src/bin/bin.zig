@@ -493,10 +493,10 @@ fn sidebar_build(row: u32, viewer_width: i32, hover_previous: ?u32) void {
     ui.set_next_padding(4, 0);
     _ = ui.label(size_text(app.entries_total_bytes));
     ui.spacer(.pixels(theme.gap_px, 1));
-    list_build(row, hover_previous);
+    list_build(row, width, hover_previous);
 }
 
-fn list_build(row: u32, hover_previous: ?u32) void {
+fn list_build(row: u32, width: f32, hover_previous: ?u32) void {
     ui.set_next_size(.fill, .fill);
     const list = ui.push_parent_box(ui.print("##list{d}", .{row}), .{
         .view_scroll = true,
@@ -522,7 +522,7 @@ fn list_build(row: u32, hover_previous: ?u32) void {
     if (start > 0) ui.spacer(.pixels(@as(f32, @floatFromInt(start)) * row_height, 1));
     for (app.entries[start..end], start..) |entry, entry_index| {
         const index: u32 = @intCast(entry_index);
-        const signal = entry_row_build(entry, index, hover_previous == index);
+        const signal = entry_row_build(entry, index, width, hover_previous == index);
         if (signal.hovering()) app.hover_entry = index;
         if (signal.clicked()) app.request = .{ .enter = entry.row };
     }
@@ -531,7 +531,7 @@ fn list_build(row: u32, hover_previous: ?u32) void {
     );
 }
 
-fn entry_row_build(entry: Entry, index: u32, linked: bool) ui.Signal {
+fn entry_row_build(entry: Entry, index: u32, width: f32, linked: bool) ui.Signal {
     const is_directory = entry.kind == .directory;
     const color = app.entry_colors[index];
     ui.set_next_size(.fraction(1, 1), .pixels(theme.row_height_px, 1));
@@ -553,17 +553,17 @@ fn entry_row_build(entry: Entry, index: u32, linked: bool) ui.Signal {
     ui.set_next(.child_align_x, .center);
     ui.set_next(.child_align_y, .center);
     _ = ui.push_parent_box("", .{});
-    _ = swatch_build(color, 9 + 5 * hot);
+    const swatch = swatch_build(color, 9 + 5 * hot);
     ui.pop_parent();
     ui.set_next(.fg_color, Color.lerp(ink, color, hot));
     ui.set_next(.font_size_px, theme.font_body_px);
     ui.set_next_size(.fill, .text(1));
-    _ = ui.label(entry.name);
+    const name = ui.label(entry.name);
     ui.set_next(.fg_color, theme.muted);
     ui.set_next(.font_size_px, theme.font_small_px);
     ui.set_next(.text_align, .end);
     ui.set_next_size(.pixels(70, 1), .text(1));
-    _ = ui.label(size_text(entry.disk_usage_bytes));
+    const size = ui.label(size_text(entry.disk_usage_bytes));
     ui.pop_parent();
 
     ui.set_next_size(.fraction(1, 1), .pixels(3, 1));
@@ -574,6 +574,12 @@ fn entry_row_build(entry: Entry, index: u32, linked: bool) ui.Signal {
     ui.set_next(.corner_radius_px, 1.5);
     _ = ui.build_box("", .{ .draw_background = true });
     ui.pop_parent();
+
+    ui.layout_now(row_box, .{ width, theme.row_height_px });
+    size.text_baseline_y = name.text_baseline_y;
+    const name_cap_height: i32 = @intFromFloat(@round(name.text_cap_height_px));
+    swatch.rect.y = name.text_baseline_y - @divFloor(name_cap_height, 2) -
+        @divFloor(swatch.rect.h, 2);
 
     const signal = ui.box_signal(row_box);
     var result = signal;

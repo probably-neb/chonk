@@ -229,7 +229,7 @@ fn nested_tile_draw(
     const sizes = box.treemap_child_sizes[children.start..end];
     const names = box.treemap_child_names[children.start..end];
     const count = squarify(&region, sizes, &nested_rects);
-    for (nested_rects[0..count], names, 0..) |child, name, child_index| {
+    for (nested_rects[0..count], names[0..count], 0..) |child, name, child_index| {
         const block = inset(child, nested_gap_px);
         if (block.w <= 0 or block.h <= 0) continue;
         if (name.len == 0) {

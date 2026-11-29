@@ -24,9 +24,10 @@ pub fn layout(root: *Box, screen_width_px: u16, screen_height_px: u16) void {
 }
 
 pub fn layout_now(box: *Box, size_px: [2]f32) void {
-    assert(!box.laid_out);
+    assert(box.laid_out_origin == null);
     box.pref_size = .{ .pixels(size_px[0], 1), .pixels(size_px[1], 1) };
-    box.rect = .{ .w = pixel_snap(size_px[0]), .h = pixel_snap(size_px[1]) };
+    box.rect.w = pixel_snap(size_px[0]);
+    box.rect.h = pixel_snap(size_px[1]);
     inline for (.{ Axis.x, Axis.y }) |axis| {
         sizes_standalone(box, axis);
         sizes_upwards(box, axis);
@@ -35,11 +36,11 @@ pub fn layout_now(box: *Box, size_px: [2]f32) void {
         positions(box, axis);
     }
     text_baselines(box);
-    box.laid_out = true;
+    box.laid_out_origin = .{ box.rect.x, box.rect.y };
 }
 
 fn is_laid_out(box: *const Box, root: *const Box) bool {
-    return box != root and box.laid_out;
+    return box != root and box.laid_out_origin != null;
 }
 
 fn next_pre_order(current: *Box, root: *const Box) ?*Box {
@@ -68,7 +69,7 @@ fn next_post_order(current: *Box, root: *Box) ?*Box {
 }
 
 fn contents_shift(box: *Box, comptime axis: Axis) void {
-    const offset = rect_position(box, axis);
+    const offset = rect_position(box, axis) - box.laid_out_origin.?[@backingInt(axis)];
     if (axis == .y) box.text_baseline_y += offset;
     var node: ?*Box = box.first orelse return;
     while (node) |descendant| : (node = ui.tree_next_pre_order(descendant, box)) {
@@ -511,12 +512,13 @@ test "laid out subtree keeps its edits and moves with its box" {
     boxes[3].pref_size = .{ .pixels(4, 1), .pixels(2, 1) };
     boxes[4].pref_size = .{ Size.fill, Size.fill };
     boxes[4].text_cap_height_px = 6;
+    row.rect = .{ .x = 2, .y = 40 };
     layout_now(row, .{ 20, 10 });
-    try testing.expectEqual(ui.Rect{ .x = 0, .y = 4, .w = 4, .h = 2 }, boxes[3].rect);
-    try testing.expectEqual(ui.Rect{ .x = 4, .y = 0, .w = 16, .h = 10 }, boxes[4].rect);
-    try testing.expectEqual(@as(i32, 8), boxes[4].text_baseline_y);
-    boxes[3].rect.y = 1;
-    boxes[4].text_baseline_y = 9;
+    try testing.expectEqual(ui.Rect{ .x = 2, .y = 44, .w = 4, .h = 2 }, boxes[3].rect);
+    try testing.expectEqual(ui.Rect{ .x = 6, .y = 40, .w = 16, .h = 10 }, boxes[4].rect);
+    try testing.expectEqual(@as(i32, 48), boxes[4].text_baseline_y);
+    boxes[3].rect.y = 41;
+    boxes[4].text_baseline_y = 49;
 
     layout(root, 30, 30);
     try testing.expectEqual(ui.Rect{ .x = 0, .y = 7, .w = 20, .h = 10 }, row.rect);
