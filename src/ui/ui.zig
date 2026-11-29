@@ -586,6 +586,16 @@ pub fn frame_dt() f32 {
     return g.dt;
 }
 
+pub fn animate(value: *f32, target: f32, halvings_per_s: f32, epsilon: f32) void {
+    assert(halvings_per_s > 0 and epsilon > 0);
+    value.* += (target - value.*) * (1 - std.math.pow(f32, 2, -halvings_per_s * g.dt));
+    if (@abs(target - value.*) <= epsilon) {
+        value.* = target;
+    } else {
+        g.animating = true;
+    }
+}
+
 pub fn set_animating() void {
     g.animating = true;
 }
@@ -599,18 +609,11 @@ pub fn boxes_dropped() u32 {
 }
 
 fn view_offsets_animate() void {
-    const rate_per_s: f32 = 20;
-    const t = @min(1, g.dt * rate_per_s);
+    const halvings_per_s: f32 = 35;
     for (g.boxes[g.frame_parity][0..g.box_count]) |*box| {
         if (!box.flags.view_scroll) continue;
         for (&box.view_offset, box.view_offset_target) |*offset, target| {
-            const distance = target - offset.*;
-            if (@abs(distance) < 0.5) {
-                offset.* = target;
-            } else {
-                offset.* += distance * t;
-                g.animating = true;
-            }
+            animate(offset, target, halvings_per_s, 0.5);
         }
     }
 }
@@ -977,6 +980,19 @@ test "persistent state carries across frames and stale boxes are pruned" {
 
     try testing.expect(box_table_lookup(gone_key) == null);
     try testing.expect(box_table_lookup(key) == second);
+}
+
+test "animate covers the same distance at any frame rate" {
+    try test_init();
+    defer test_deinit();
+    var coarse: f32 = 0;
+    g.dt = 1.0 / 30.0;
+    animate(&coarse, 100, 35, 0.01);
+    var fine: f32 = 0;
+    g.dt = 1.0 / 240.0;
+    for (0..8) |_| animate(&fine, 100, 35, 0.01);
+    try testing.expectApproxEqAbs(coarse, fine, 0.001);
+    try testing.expect(coarse > 50 and coarse < 100);
 }
 
 test "boxes past the budget are dropped, not linked" {

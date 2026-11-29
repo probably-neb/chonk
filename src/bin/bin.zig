@@ -31,6 +31,7 @@ const theme = struct {
     const sidebar_share = 0.27;
     const sidebar_min_px = 260;
     const sidebar_max_px = 400;
+    const scan_rate_halvings_per_s = 9;
 
     fn color_for(rank: usize, kind: EntryKind) Color {
         if (kind == .rest) return rest;
@@ -110,7 +111,7 @@ const App = struct {
     entry_count: u32,
     entries_total_bytes: u64,
     entries_scanned_previous: u64,
-    scan_rate_per_s: f64,
+    scan_rate_per_s: f32,
     stats_shown: bool,
     entries_row: u32,
     entries_final: bool,
@@ -445,10 +446,10 @@ fn status_build(row: u32) Status {
 
 fn status_text(row: u32, scanning: bool) []const u8 {
     const scanned = app.index.entries_scanned.load(.monotonic);
-    const dt = rl.getFrameTime();
-    if (dt > 0) {
-        const rate = @as(f64, @floatFromInt(scanned -| app.entries_scanned_previous)) / dt;
-        app.scan_rate_per_s = app.scan_rate_per_s * 0.9 + rate * 0.1;
+    const dt = ui.frame_dt();
+    if (scanning and dt > 0) {
+        const rate = @as(f32, @floatFromInt(scanned -| app.entries_scanned_previous)) / dt;
+        ui.animate(&app.scan_rate_per_s, rate, theme.scan_rate_halvings_per_s, 1);
     }
     app.entries_scanned_previous = scanned;
     const stats_suffix = if (app.stats_shown) ui.print(" · {d} fps", .{rl.getFPS()}) else "";
